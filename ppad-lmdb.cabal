@@ -40,6 +40,7 @@ library
   cc-options:       -w
   ghc-options:
       -Wall
+      -optc-Wno-incompatible-pointer-types
   if flag(llvm)
     ghc-options: -fllvm -O2
   if !os(windows)
