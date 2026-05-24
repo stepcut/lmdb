@@ -1,0 +1,6 @@
+dist-newstyle/
+result
+result-doc
+*.hi
+*.o
+.direnv/

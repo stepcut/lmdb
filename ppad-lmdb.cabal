@@ -1,0 +1,92 @@
+cabal-version:      3.0
+name:               ppad-lmdb
+version:            0.1.0
+synopsis:           Minimal bindings to LMDB
+license:            MIT
+license-file:       LICENSE
+author:             Jared Tobin
+maintainer:         jared@ppad.tech
+category:           Database
+build-type:         Simple
+tested-with:        GHC == 9.10.3
+extra-doc-files:    CHANGELOG
+
+description:
+  Minimal bindings to LMDB (Lightning Memory-Mapped Database), an
+  embedded ACID key-value store. Links against the system liblmdb
+  via pkg-config; the bundled nix flake provides one.
+
+flag llvm
+  description: Use GHC's LLVM backend.
+  default:     False
+  manual:      True
+
+source-repository head
+  type:     git
+  location: git.ppad.tech/lmdb.git
+
+library
+  default-language: Haskell2010
+  hs-source-dirs:   lib
+  ghc-options:
+      -Wall
+  if flag(llvm)
+    ghc-options: -fllvm -O2
+  exposed-modules:
+      Database.LMDB
+      Database.LMDB.Internal
+  build-depends:
+      base       >= 4.9  && < 5
+    , bytestring >= 0.9  && < 0.13
+  pkgconfig-depends: lmdb
+
+test-suite lmdb-tests
+  type:                exitcode-stdio-1.0
+  default-language:    Haskell2010
+  hs-source-dirs:      test
+  main-is:             Main.hs
+  ghc-options:
+      -rtsopts -Wall -O2
+  build-depends:
+      base
+    , bytestring
+    , containers
+    , directory
+    , filepath
+    , ppad-lmdb
+    , QuickCheck
+    , tasty
+    , tasty-hunit
+    , tasty-quickcheck
+
+benchmark lmdb-bench
+  type:                exitcode-stdio-1.0
+  default-language:    Haskell2010
+  hs-source-dirs:      bench
+  main-is:             Main.hs
+  ghc-options:
+      -rtsopts -O2 -Wall
+  build-depends:
+      base
+    , bytestring
+    , criterion
+    , directory
+    , filepath
+    , ppad-lmdb
+
+benchmark lmdb-weigh
+  type:                exitcode-stdio-1.0
+  default-language:    Haskell2010
+  hs-source-dirs:      bench
+  main-is:             Weight.hs
+  ghc-options:
+      -rtsopts -O2 -Wall -fno-warn-orphans
+  if flag(llvm)
+    ghc-options: -fllvm
+  build-depends:
+      base
+    , bytestring
+    , directory
+    , filepath
+    , ppad-lmdb
+    , weigh
