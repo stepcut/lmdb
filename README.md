@@ -1,4 +1,4 @@
-# lmdb
+# ppad-lmdb
 
 [![](https://img.shields.io/hackage/v/ppad-lmdb?color=blue)](https://hackage.haskell.org/package/ppad-lmdb)
 ![](https://img.shields.io/badge/license-MIT-brightgreen)
@@ -10,8 +10,8 @@ zero-copy on reads, MMAP-backed, and has no server process; this
 library exposes just enough of its C API to use it as a persistent
 key-value blob store.
 
-Links against the system `liblmdb` via `pkg-config`. The bundled
-`flake.nix` provides one via `pkgs.lmdb`.
+The upstream LMDB C source is vendored under `cbits/` at release
+`LMDB_0.9.33`; no external `liblmdb` is required.
 
 ## Usage
 

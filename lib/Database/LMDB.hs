@@ -10,8 +10,8 @@
 --
 -- Minimal bindings to
 -- [LMDB](https://www.symas.com/lmdb), an embedded ACID key-value
--- store. Links against the system @liblmdb@ via @pkg-config@; the
--- bundled nix flake provides one.
+-- store. The upstream LMDB C source is vendored under @cbits\/@ at
+-- release @LMDB_0.9.33@; no external @liblmdb@ is needed.
 --
 -- LMDB has a single-writer, many-reader transaction model and uses
 -- memory mapping for zero-copy reads. This module presents that as a

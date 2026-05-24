@@ -25,11 +25,9 @@
           ${lib} = new.callCabal2nix lib ./. { };
         });
 
-        cc        = pkgs.stdenv.cc;
-        ghc       = hpkgs.ghc;
-        cabal     = hpkgs.cabal-install;
-        lmdb      = pkgs.lmdb;
-        pkgconfig = pkgs.pkg-config;
+        cc    = pkgs.stdenv.cc;
+        ghc   = hpkgs.ghc;
+        cabal = hpkgs.cabal-install;
       in
         {
           packages.default = hpkgs.${lib};
@@ -45,8 +43,6 @@
               cabal
               cc
               llvm
-              lmdb
-              pkgconfig
             ];
 
             doBenchmark = true;
@@ -58,7 +54,7 @@
               echo "ghc:   $(${ghc}/bin/ghc --version)"
               echo "cabal: $(${cabal}/bin/cabal --version | head -1)"
               echo "llc:   $(${llvm}/bin/llc --version | awk '/LLVM version/ {$1=$1; print; exit}')"
-              echo "lmdb:  ${lmdb.version}"
+              echo "lmdb:  vendored at LMDB_0.9.33 (cbits/)"
             '';
           };
         }
