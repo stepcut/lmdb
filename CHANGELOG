@@ -1,6 +1,6 @@
 # Changelog
 
-- 0.1.0 (unreleased)
-  * Initial release: minimal bindings to OpenLDAP LMDB. Supports
-    environments, transactions (phantom-typed read-only vs read-write),
-    databases, get / put / del, and cursor-based range scans.
+- 0.1.0 (2026-05-24)
+  * Initial release, consisting of support for LMDB environments,
+    transactions, basic row operations (get, put, del), and range scans.
+
