@@ -57,7 +57,7 @@
               echo "cc:    $(${cc}/bin/cc --version | head -1)"
               echo "ghc:   $(${ghc}/bin/ghc --version)"
               echo "cabal: $(${cabal}/bin/cabal --version | head -1)"
-              echo "llc:   $(${llvm}/bin/llc --version | head -2 | tail -1)"
+              echo "llc:   $(${llvm}/bin/llc --version | awk '/LLVM version/ {$1=$1; print; exit}')"
               echo "lmdb:  ${lmdb.version}"
             '';
           };
