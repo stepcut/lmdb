@@ -1,7 +1,7 @@
 cabal-version:      3.0
 name:               ppad-lmdb
 version:            0.1.0
-synopsis:           Minimal bindings to LMDB
+synopsis:           Minimal bindings to LMDB.
 license:            MIT
 license-file:       LICENSE
 author:             Jared Tobin
@@ -10,11 +10,11 @@ category:           Database
 build-type:         Simple
 tested-with:        GHC == 9.10.3
 extra-doc-files:    CHANGELOG
-
 description:
-  Minimal bindings to LMDB (Lightning Memory-Mapped Database), an
-  embedded ACID key-value store. Links against the system liblmdb
-  via pkg-config; the bundled nix flake provides one.
+  Minimal bindings to
+  [LMDB](https://www.symas.com/lmdb) (Lightning Memory-Mapped
+  Database), an embedded ACID key-value store. Links against the system
+  liblmdb via pkg-config; the bundled nix flake provides one.
 
 flag llvm
   description: Use GHC's LLVM backend.

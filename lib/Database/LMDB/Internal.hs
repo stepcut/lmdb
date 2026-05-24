@@ -8,34 +8,34 @@
 -- Maintainer: Jared Tobin <jared@ppad.tech>
 --
 -- Raw FFI declarations and constants for the LMDB C API. This module
--- is exported for power-users; prefer "Database.LMDB" for the safe,
+-- is exposed for power users; prefer "Database.LMDB" for the safe,
 -- bracketed interface.
 
 module Database.LMDB.Internal (
-  -- * opaque handles
+  -- * Opaque handles
     MDB_env
   , MDB_txn
   , MDB_dbi
   , MDB_cursor
 
-  -- * value pair
-  , MDB_val (..)
+  -- * Value pair
+  , MDB_val(..)
 
-  -- * environment flags
+  -- * Environment flags
   , _MDB_NOSUBDIR
   , _MDB_NOSYNC
   , _MDB_RDONLY
   , _MDB_NOMETASYNC
   , _MDB_NOTLS
 
-  -- * database open flags
+  -- * Database open flags
   , _MDB_CREATE
 
-  -- * put flags
+  -- * Put flags
   , _MDB_NOOVERWRITE
   , _MDB_APPEND
 
-  -- * cursor ops
+  -- * Cursor operations
   , _MDB_FIRST
   , _MDB_LAST
   , _MDB_NEXT
@@ -44,7 +44,7 @@ module Database.LMDB.Internal (
   , _MDB_SET_RANGE
   , _MDB_GET_CURRENT
 
-  -- * error codes
+  -- * Error codes
   , _MDB_SUCCESS
   , _MDB_KEYEXIST
   , _MDB_NOTFOUND
@@ -57,7 +57,7 @@ module Database.LMDB.Internal (
   , _MDB_BAD_VALSIZE
   , _MDB_BAD_DBI
 
-  -- * environment lifecycle
+  -- * Environment lifecycle
   , mdb_env_create
   , mdb_env_open
   , mdb_env_close
@@ -65,26 +65,26 @@ module Database.LMDB.Internal (
   , mdb_env_set_maxdbs
   , mdb_env_sync
 
-  -- * transactions
+  -- * Transactions
   , mdb_txn_begin
   , mdb_txn_commit
   , mdb_txn_abort
 
-  -- * databases
+  -- * Databases
   , mdb_dbi_open
   , mdb_dbi_close
 
-  -- * key-value ops
+  -- * Key-value operations
   , mdb_get
   , mdb_put
   , mdb_del
 
-  -- * cursors
+  -- * Cursors
   , mdb_cursor_open
   , mdb_cursor_close
   , mdb_cursor_get
 
-  -- * diagnostics
+  -- * Diagnostics
   , mdb_strerror
   ) where
 
@@ -115,14 +115,18 @@ data MDB_val = MDB_val
 
 instance Storable MDB_val where
   sizeOf    _ = 2 * sizeOf (undefined :: Ptr ())
+  {-# INLINE sizeOf #-}
   alignment _ = alignment   (undefined :: Ptr ())
+  {-# INLINE alignment #-}
   peek p = do
     sz <- peekByteOff p 0
     pd <- peekByteOff p (sizeOf (undefined :: Ptr ()))
     pure (MDB_val sz pd)
+  {-# INLINE peek #-}
   poke p (MDB_val sz pd) = do
     pokeByteOff p 0 sz
     pokeByteOff p (sizeOf (undefined :: Ptr ())) pd
+  {-# INLINE poke #-}
 
 -- environment flags ----------------------------------------------------------
 

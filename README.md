@@ -1,6 +1,8 @@
 # lmdb
 
+[![](https://img.shields.io/hackage/v/ppad-lmdb?color=blue)](https://hackage.haskell.org/package/ppad-lmdb)
 ![](https://img.shields.io/badge/license-MIT-brightgreen)
+[![](https://img.shields.io/badge/haddock-lmdb-lightblue)](https://docs.ppad.tech/lmdb)
 
 Minimal Haskell bindings to [LMDB][lmdb] (Lightning Memory-Mapped
 Database), an embedded ACID key-value store. LMDB is single-writer,
@@ -20,7 +22,8 @@ A sample GHCi session:
   > import qualified Database.LMDB as L
   >
   > -- open an environment + dbi, write a value, read it back
-  > L.withEnv "/tmp/mydb" L.defaultEnvFlags { L.envNoSubdir = True } $ \env -> do
+  > let flags = L.defaultEnvFlags { L.envNoSubdir = True }
+  > L.withEnv "/tmp/mydb" flags $ \env -> do
   >   L.withWriteTxn env $ \txn -> do
   >     dbi <- L.openDbi txn Nothing True
   >     L.put txn dbi "hello" "world"
@@ -30,12 +33,32 @@ A sample GHCi session:
   Just "world"
 ```
 
-Read-only transactions and read-write transactions are distinguished
-at the type level via a phantom parameter, so writing from a read-only
-transaction is a compile-time error.
+Read-only and read-write transactions are distinguished at the type
+level via a phantom parameter, so writing from a read-only transaction
+is a compile-time error.
 
 ## Documentation
 
-Haddocks are exported from the `Database.LMDB` module.
+Haddocks (API documentation, etc.) are hosted at
+[docs.ppad.tech/lmdb](https://docs.ppad.tech/lmdb).
+
+## Development
+
+You'll require [Nix][nixos] with [flake][flake] support enabled. Enter a
+development shell with:
+
+```
+$ nix develop
+```
+
+Then do e.g.:
+
+```
+$ cabal repl ppad-lmdb
+```
+
+to get a REPL for the main library.
 
 [lmdb]: https://www.symas.com/lmdb
+[nixos]: https://nixos.org/
+[flake]: https://nixos.org/manual/nix/unstable/command-ref/new-cli/nix3-flake.html
