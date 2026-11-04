@@ -286,6 +286,35 @@ unitTests = testGroup "unit"
           L.withCursor txn dbi $ \cur ->
             L.cursorSeek cur "b"
         r @?= Just ("c", "3")
+
+  , testCase "cursorSeek past the last key finds nothing" $
+      withTmpDb flags $ \env dbi -> do
+        writeKV env dbi [ ("a","1"), ("c","3") ]
+        r <- L.withReadTxn env $ \txn ->
+          L.withCursor txn dbi $ \cur ->
+            L.cursorSeek cur "d"
+        r @?= Nothing
+
+  , testCase "cursor walks keys in descending order" $
+      withTmpDb flags $ \env dbi -> do
+        let kvs = [ (BSC.pack [c], BSC.pack [c])
+                  | c <- "abcdefghij" ]
+        writeKV env dbi kvs
+        seen <- L.withReadTxn env $ \txn ->
+          L.withCursor txn dbi $ \cur -> do
+            let go acc Nothing   = pure (reverse acc)
+                go acc (Just kv) = L.cursorPrev cur >>= go (kv : acc)
+            L.cursorLast cur >>= go []
+        seen @?= reverse kvs
+
+  , testCase "cursors on an empty database find nothing" $
+      withTmpDb flags $ \env dbi -> do
+        r <- L.withReadTxn env $ \txn ->
+          L.withCursor txn dbi $ \cur ->
+            (,,) <$> L.cursorFirst cur
+                 <*> L.cursorLast cur
+                 <*> L.cursorSeek cur "a"
+        r @?= (Nothing, Nothing, Nothing)
   ]
 
 -- walk a cursor, accumulating pairs from current position to end
