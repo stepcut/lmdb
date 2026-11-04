@@ -29,21 +29,21 @@ main = do
                 , L.envMaxDbs  = 4
                 }
   L.withEnv dir flags $ \env -> do
+    dbi <- L.openDbi env Nothing True
     -- pre-populate
-    L.withWriteTxn env $ \txn -> do
-      dbi <- L.openDbi txn Nothing True
+    L.withWriteTxn env $ \txn ->
       forM_ (kvs 10000) $ \(k, v) -> L.put txn dbi k v
     defaultMain
       [ bgroup "put"
-          [ bench "1k inserts (one txn)"  $ whnfIO (insert env 1000)
-          , bench "10k inserts (one txn)" $ whnfIO (insert env 10000)
+          [ bench "1k inserts (one txn)"  $ whnfIO (insert env dbi 1000)
+          , bench "10k inserts (one txn)" $ whnfIO (insert env dbi 10000)
           ]
       , bgroup "get"
-          [ bench "1k random hits"        $ whnfIO (readN env 1000)
-          , bench "10k random hits"       $ whnfIO (readN env 10000)
+          [ bench "1k random hits"        $ whnfIO (readN env dbi 1000)
+          , bench "10k random hits"       $ whnfIO (readN env dbi 10000)
           ]
       , bgroup "cursor"
-          [ bench "scan 10k entries"      $ whnfIO (scanAll env)
+          [ bench "scan 10k entries"      $ whnfIO (scanAll env dbi)
           ]
       ]
   removeDirectoryRecursive dir
@@ -61,21 +61,18 @@ mkVal i = BSL.toStrict (BB.toLazyByteString (BB.string7 "v" <> BB.intDec i))
 
 -- workloads ------------------------------------------------------------------
 
-insert :: L.Env -> Int -> IO ()
-insert env n = L.withWriteTxn env $ \txn -> do
-  dbi <- L.openDbi txn Nothing False
+insert :: L.Env -> L.Dbi -> Int -> IO ()
+insert env dbi n = L.withWriteTxn env $ \txn ->
   forM_ (kvs n) $ \(k, v) -> L.put txn dbi k v
 
-readN :: L.Env -> Int -> IO ()
-readN env n = L.withReadTxn env $ \txn -> do
-  dbi <- L.openDbi txn Nothing False
+readN :: L.Env -> L.Dbi -> Int -> IO ()
+readN env dbi n = L.withReadTxn env $ \txn ->
   forM_ [0 .. n - 1] $ \i -> do
     _ <- L.get txn dbi (mkKey i)
     pure ()
 
-scanAll :: L.Env -> IO Int
-scanAll env = L.withReadTxn env $ \txn -> do
-  dbi <- L.openDbi txn Nothing False
+scanAll :: L.Env -> L.Dbi -> IO Int
+scanAll env dbi = L.withReadTxn env $ \txn ->
   L.withCursor txn dbi $ \cur -> do
     let go !acc Nothing  = pure acc
         go !acc (Just _) = L.cursorNext cur >>= go (acc + 1)

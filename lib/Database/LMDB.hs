@@ -70,7 +70,7 @@ import Control.Exception
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Unsafe as BU
 import Foreign.C.Error (Errno(..), eINVAL)
-import Foreign.C.String (peekCString, withCString)
+import Foreign.C.String (CString, peekCString, withCString)
 import Foreign.C.Types (CInt, CSize, CUInt)
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
 import Foreign.Ptr (Ptr, nullPtr, plusPtr)
@@ -96,7 +96,7 @@ data RW
 --   transactions.
 newtype Txn s = Txn (Ptr MDB_txn)
 
--- | A database identifier within an 'Env'.
+-- | A database handle, valid until its 'Env' is closed.
 newtype Dbi = Dbi MDB_dbi
 
 -- | A cursor for range-scanning a 'Dbi'.
@@ -260,12 +260,17 @@ withReadTxn env act =
 --
 --   >>> withWriteTxn env $ \txn -> ...
 withWriteTxn :: Env -> (Txn RW -> IO a) -> IO a
-withWriteTxn env@(Env _ lock) act =
+withWriteTxn env act = locked env 0 (act . Txn)
+
+-- Run a txn under the env lock, committing if the action returns
+-- normally and aborting if it throws.
+locked :: Env -> CUInt -> (Ptr MDB_txn -> IO a) -> IO a
+locked env@(Env _ lock) flags act =
   -- writers queue on the lock, not on LMDB's own mutex, which would
   -- block an OS thread: under the non-threaded RTS, the only one
   withMVar lock $ \_ -> pinned $ mask $ \restore -> do
-    txnp <- beginTxn env 0
-    r <- restore (act (Txn txnp)) `onException` mdb_txn_abort txnp
+    txnp <- beginTxn env flags
+    r <- restore (act txnp) `onException` mdb_txn_abort txnp
     -- the commit runs masked, and must not be followed by an abort:
     -- mdb_txn_commit ends the txn whether or not it succeeds
     check =<< mdb_txn_commit txnp
@@ -280,27 +285,39 @@ pinned act
 
 -- databases ------------------------------------------------------------------
 
--- | Open a database within a transaction. Pass 'Nothing' for the
---   unnamed default database. If the @create@ flag is 'True', the
---   database is created if it does not already exist — and the
---   transaction must be a read-write transaction.
+-- | Open a database, in a transaction of its own. Pass 'Nothing' for
+--   the unnamed default database. If @create@ is 'True', the database
+--   is created if it does not already exist, which requires a
+--   writable environment; otherwise a missing named database throws
+--   'LMDBNotFound'.
 --
---   >>> dbi <- openDbi txn Nothing True
+--   The handle is valid until the 'Env' is closed. Open each database
+--   once, up front, and reuse the handle: a transaction that began
+--   before 'openDbi' returned can't use it. Like a write transaction,
+--   'openDbi' must not be called within 'withWriteTxn'.
+--
+--   >>> dbi <- openDbi env Nothing True
 openDbi
-  :: Txn s
+  :: Env
   -> Maybe BS.ByteString -- ^ database name; 'Nothing' for the default
   -> Bool                -- ^ create if not present
   -> IO Dbi
-openDbi (Txn txnp) mname create = alloca $ \pp -> do
-  let flags = if create then _MDB_CREATE else 0
-      go cstr = do
-        check =<< mdb_dbi_open txnp cstr flags pp
-        Dbi <$> peek pp
-  case mname of
-    Nothing -> go nullPtr
-    Just nm
-      | BS.elem 0 nm -> invalid "openDbi: database name contains NUL"
-      | otherwise    -> BS.useAsCString nm go
+openDbi env mname create = withName mname $ \cname ->
+  -- LMDB forbids concurrent mdb_dbi_open calls, and keeps a handle
+  -- only once the txn that opened it commits; 'locked' ensures both
+  locked env txnFlags $ \txnp -> alloca $ \pp -> do
+    check =<< mdb_dbi_open txnp cname dbiFlags pp
+    Dbi <$> peek pp
+  where
+    (txnFlags, dbiFlags)
+      | create    = (0, _MDB_CREATE)
+      | otherwise = (_MDB_RDONLY, 0)
+
+withName :: Maybe BS.ByteString -> (CString -> IO a) -> IO a
+withName Nothing k = k nullPtr
+withName (Just nm) k
+  | BS.elem 0 nm = invalid "openDbi: database name contains NUL"
+  | otherwise    = BS.useAsCString nm k
 
 -- bytestring <-> MDB_val helpers --------------------------------------------
 

@@ -29,13 +29,13 @@ main = do
                    , L.envMaxDbs  = 4
                    }
   L.withEnv dir envFlags $ \env -> do
-    L.withWriteTxn env $ \txn -> do
-      dbi <- L.openDbi txn Nothing True
+    dbi <- L.openDbi env Nothing True
+    L.withWriteTxn env $ \txn ->
       forM_ (kvs 1000) $ \(k, v) -> L.put txn dbi k v
     mainWith $ do
-      io "1k put (one txn)"  (insert env) 1000
-      io "1k get (one txn)"  (readN env)  1000
-      io "scan 1k entries"   scanAll      env
+      io "1k put (one txn)"  (insert env dbi) 1000
+      io "1k get (one txn)"  (readN env dbi)  1000
+      io "scan 1k entries"   (scanAll env)   dbi
   existsAfter <- doesDirectoryExist dir
   if existsAfter then removeDirectoryRecursive dir else pure ()
 
@@ -48,21 +48,18 @@ mkKey i = BSL.toStrict (BB.toLazyByteString (BB.string7 "k" <> BB.intDec i))
 mkVal :: Int -> BS.ByteString
 mkVal i = BSL.toStrict (BB.toLazyByteString (BB.string7 "v" <> BB.intDec i))
 
-insert :: L.Env -> Int -> IO ()
-insert env n = L.withWriteTxn env $ \txn -> do
-  dbi <- L.openDbi txn Nothing False
+insert :: L.Env -> L.Dbi -> Int -> IO ()
+insert env dbi n = L.withWriteTxn env $ \txn ->
   forM_ (kvs n) $ \(k, v) -> L.put txn dbi k v
 
-readN :: L.Env -> Int -> IO ()
-readN env n = L.withReadTxn env $ \txn -> do
-  dbi <- L.openDbi txn Nothing False
+readN :: L.Env -> L.Dbi -> Int -> IO ()
+readN env dbi n = L.withReadTxn env $ \txn ->
   forM_ [0 .. n - 1] $ \i -> do
     _ <- L.get txn dbi (mkKey i)
     pure ()
 
-scanAll :: L.Env -> IO Int
-scanAll env = L.withReadTxn env $ \txn -> do
-  dbi <- L.openDbi txn Nothing False
+scanAll :: L.Env -> L.Dbi -> IO Int
+scanAll env dbi = L.withReadTxn env $ \txn ->
   L.withCursor txn dbi $ \cur -> do
     mfirst <- L.cursorFirst cur
     let go !acc Nothing  = pure acc

@@ -27,30 +27,31 @@ A sample GHCi session:
   >       , L.envMapSize  = 256 * 1024 * 1024  -- 256 MiB
   >       }
   >
-  > -- populate the env in a write transaction
-  > L.withEnv "/tmp/mydb" flags $ \env ->
-  >   L.withWriteTxn env $ \txn -> do
-  >     dbi <- L.openDbi txn Nothing True
-  >     L.put txn dbi "apple"  "red"
-  >     L.put txn dbi "banana" "yellow"
-  >     L.put txn dbi "cherry" "red"
+  > env <- L.open "/tmp/mydb" flags
+  >
+  > -- open (here, creating) the default database once, and reuse the
+  > -- handle for the life of the env
+  > dbi <- L.openDbi env Nothing True
+  >
+  > -- populate it in a write transaction
+  > L.withWriteTxn env $ \txn -> do
+  >   L.put txn dbi "apple"  "red"
+  >   L.put txn dbi "banana" "yellow"
+  >   L.put txn dbi "cherry" "red"
   >
   > -- point lookup
-  > L.withEnv "/tmp/mydb" flags $ \env ->
-  >   L.withReadTxn env $ \txn -> do
-  >     dbi <- L.openDbi txn Nothing False
-  >     L.get txn dbi "banana"
+  > L.withReadTxn env $ \txn -> L.get txn dbi "banana"
   Just "yellow"
   >
   > -- range scan; every entry with key >= "b"
-  > L.withEnv "/tmp/mydb" flags $ \env ->
-  >   L.withReadTxn env $ \txn -> do
-  >     dbi <- L.openDbi txn Nothing False
-  >     L.withCursor txn dbi $ \cur -> do
-  >       let go acc Nothing   = pure (reverse acc)
-  >           go acc (Just kv) = L.cursorNext cur >>= go (kv : acc)
-  >       L.cursorSeek cur "b" >>= go []
+  > L.withReadTxn env $ \txn ->
+  >   L.withCursor txn dbi $ \cur -> do
+  >     let go acc Nothing   = pure (reverse acc)
+  >         go acc (Just kv) = L.cursorNext cur >>= go (kv : acc)
+  >     L.cursorSeek cur "b" >>= go []
   [("banana","yellow"),("cherry","red")]
+  >
+  > L.close env
 ```
 
 ## Performance
