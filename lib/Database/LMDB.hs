@@ -64,7 +64,7 @@ module Database.LMDB (
   ) where
 
 import Control.Exception
-  ( Exception, bracket, bracketOnError, mask, onException, throwIO)
+  (Exception, bracket, mask, onException, throwIO)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Unsafe as BU
 import Foreign.C.String (peekCString, withCString)
@@ -221,26 +221,21 @@ beginTxn (Env envp) flags = alloca $ \pp -> do
 --
 --   >>> withReadTxn env $ \txn -> ...
 withReadTxn :: Env -> (Txn RO -> IO a) -> IO a
-withReadTxn env act = bracketOnError
-  (beginTxn env _MDB_RDONLY)
-  mdb_txn_abort
-  (\txnp -> do
-      r <- act (Txn txnp)
-      mdb_txn_abort txnp
-      pure r)
+withReadTxn env act =
+  bracket (beginTxn env _MDB_RDONLY) mdb_txn_abort (act . Txn)
 
 -- | Run an action in a read-write transaction. Commits if the action
 --   returns normally; aborts on exception.
 --
 --   >>> withWriteTxn env $ \txn -> ...
 withWriteTxn :: Env -> (Txn RW -> IO a) -> IO a
-withWriteTxn env act = bracketOnError
-  (beginTxn env 0)
-  mdb_txn_abort
-  (\txnp -> do
-      r <- act (Txn txnp)
-      check =<< mdb_txn_commit txnp
-      pure r)
+withWriteTxn env act = mask $ \restore -> do
+  txnp <- beginTxn env 0
+  r <- restore (act (Txn txnp)) `onException` mdb_txn_abort txnp
+  -- the commit runs masked, and must not be followed by an abort:
+  -- mdb_txn_commit ends the txn whether or not it succeeds
+  check =<< mdb_txn_commit txnp
+  pure r
 
 -- databases ------------------------------------------------------------------
 

@@ -108,6 +108,25 @@ unitTests = testGroup "unit"
           L.get txn dbi "k"
         v @?= Nothing
 
+  , testCase "failed commit leaves env usable" $
+      withTmpEnv flags { L.envMapSize = 1024 * 1024 } $ \env -> do
+        -- a caught MapFull poisons the txn, so its commit must fail
+        r <- E.try $ L.withWriteTxn env $ \txn -> do
+          dbi <- L.openDbi txn Nothing True
+          full <- E.try $ forM_ [0 :: Int ..] $ \i ->
+            L.put txn dbi (BSC.pack (show i)) (BS.replicate 512 0)
+          case full of
+            Left L.LMDBMapFull -> pure ()
+            _ -> assertFailure "expected LMDBMapFull"
+        case r of
+          Left (L.LMDBOther (-30782) _) -> pure () -- MDB_BAD_TXN
+          _ -> assertFailure ("expected MDB_BAD_TXN, got " ++ show r)
+        forM_ [1 :: Int .. 3] $ \_ -> writeKV env [("k", "v")]
+        v <- L.withReadTxn env $ \txn -> do
+          dbi <- L.openDbi txn Nothing False
+          L.get txn dbi "k"
+        v @?= Just "v"
+
   , testCase "cursor walks keys in ascending order" $
       withTmpEnv flags $ \env -> do
         let kvs = [ (BSC.pack [c], BSC.pack [c])
