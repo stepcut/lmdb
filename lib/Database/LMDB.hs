@@ -63,6 +63,8 @@ module Database.LMDB (
   , LMDBException(..)
   ) where
 
+import Control.Concurrent (rtsSupportsBoundThreads, runInBoundThread)
+import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Exception
   (Exception, bracket, mask, onException, throwIO)
 import qualified Data.ByteString as BS
@@ -79,7 +81,9 @@ import Database.LMDB.Internal
 
 -- | An LMDB environment. Roughly, an open database file (or, with
 --   'envNoSubdir' off, a directory containing one).
-newtype Env = Env (Ptr MDB_env)
+data Env = Env
+  {-# UNPACK #-} !(Ptr MDB_env)
+  {-# UNPACK #-} !(MVar ()) -- held for the duration of a write txn
 
 -- | Phantom tag for read-only transactions.
 data RO
@@ -133,9 +137,12 @@ defaultEnvFlags = EnvFlags
   , envNoSync   = False
   }
 
+-- MDB_NOTLS is always set: GHC multiplexes Haskell threads over OS
+-- threads, so reader slots must belong to txns rather than threads.
 envFlagBits :: EnvFlags -> CUInt
 envFlagBits EnvFlags { envNoSubdir = nsd, envReadOnly = ro, envNoSync = ns } =
-  (if nsd then _MDB_NOSUBDIR else 0)
+  _MDB_NOTLS
+    + (if nsd then _MDB_NOSUBDIR else 0)
     + (if ro then _MDB_RDONLY   else 0)
     + (if ns then _MDB_NOSYNC   else 0)
 
@@ -191,24 +198,26 @@ invalid msg = throwIO (LMDBOther (fromIntegral e) msg)
 --
 --   >>> env <- open "/tmp/mydb" defaultEnvFlags { envNoSubdir = True }
 open :: FilePath -> EnvFlags -> IO Env
-open path flags = mask $ \restore -> do
-  envp <- alloca $ \pp -> do
-    check =<< mdb_env_create pp
-    peek pp
-  let env = Env envp
-  flip onException (close env) . restore $ do
-    check =<< mdb_env_set_mapsize envp
-                  (fromIntegral (envMapSize flags))
-    check =<< mdb_env_set_maxdbs envp
-                  (fromIntegral (envMaxDbs flags))
-    withCString path $ \cpath ->
-      check =<< mdb_env_open envp cpath (envFlagBits flags) 0o644
-  pure env
+open path flags = do
+  lock <- newMVar ()
+  mask $ \restore -> do
+    envp <- alloca $ \pp -> do
+      check =<< mdb_env_create pp
+      peek pp
+    let env = Env envp lock
+    flip onException (close env) . restore $ do
+      check =<< mdb_env_set_mapsize envp
+                    (fromIntegral (envMapSize flags))
+      check =<< mdb_env_set_maxdbs envp
+                    (fromIntegral (envMaxDbs flags))
+      withCString path $ \cpath ->
+        check =<< mdb_env_open envp cpath (envFlagBits flags) 0o644
+    pure env
 
 -- | Close an environment. Must not be called while transactions are
 --   live.
 close :: Env -> IO ()
-close (Env envp) = mdb_env_close envp
+close (Env envp _) = mdb_env_close envp
 
 -- | Bracketed environment lifecycle: 'open' the environment, run the
 --   action, 'close' on exit (including async exceptions).
@@ -220,12 +229,16 @@ withEnv path flags = bracket (open path flags) close
 -- transactions ---------------------------------------------------------------
 
 beginTxn :: Env -> CUInt -> IO (Ptr MDB_txn)
-beginTxn (Env envp) flags = alloca $ \pp -> do
+beginTxn (Env envp _) flags = alloca $ \pp -> do
   check =<< mdb_txn_begin envp nullPtr flags pp
   peek pp
 
 -- | Run an action in a read-only transaction. The transaction is
 --   aborted on exit; read transactions have no work to commit.
+--
+--   Read transactions don't wait on writers. They may be nested, or
+--   run from any number of threads at once, up to LMDB's limit of
+--   126 concurrent readers.
 --
 --   >>> withReadTxn env $ \txn -> ...
 withReadTxn :: Env -> (Txn RO -> IO a) -> IO a
@@ -235,15 +248,35 @@ withReadTxn env act =
 -- | Run an action in a read-write transaction. Commits if the action
 --   returns normally; aborts on exception.
 --
+--   Write transactions are serialized: one waits for any other in
+--   progress to finish. They must not be nested.
+--
+--   LMDB requires a write transaction to begin and end on the same
+--   OS thread. Under the threaded RTS, if the calling thread is
+--   unbound, the action therefore runs in a temporary bound thread
+--   (see 'Control.Concurrent.runInBoundThread'), and asynchronous
+--   exceptions thrown to the caller are deferred until the
+--   transaction has ended.
+--
 --   >>> withWriteTxn env $ \txn -> ...
 withWriteTxn :: Env -> (Txn RW -> IO a) -> IO a
-withWriteTxn env act = mask $ \restore -> do
-  txnp <- beginTxn env 0
-  r <- restore (act (Txn txnp)) `onException` mdb_txn_abort txnp
-  -- the commit runs masked, and must not be followed by an abort:
-  -- mdb_txn_commit ends the txn whether or not it succeeds
-  check =<< mdb_txn_commit txnp
-  pure r
+withWriteTxn env@(Env _ lock) act =
+  -- writers queue on the lock, not on LMDB's own mutex, which would
+  -- block an OS thread: under the non-threaded RTS, the only one
+  withMVar lock $ \_ -> pinned $ mask $ \restore -> do
+    txnp <- beginTxn env 0
+    r <- restore (act (Txn txnp)) `onException` mdb_txn_abort txnp
+    -- the commit runs masked, and must not be followed by an abort:
+    -- mdb_txn_commit ends the txn whether or not it succeeds
+    check =<< mdb_txn_commit txnp
+    pure r
+
+-- Run an action on a single OS thread. Under the non-threaded RTS,
+-- all Haskell code already does.
+pinned :: IO a -> IO a
+pinned act
+  | rtsSupportsBoundThreads = runInBoundThread act
+  | otherwise               = act
 
 -- databases ------------------------------------------------------------------
 

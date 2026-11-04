@@ -2,8 +2,17 @@
 
 module Main where
 
+import Control.Concurrent
+  ( forkIO
+  , isCurrentThreadBound
+  , newEmptyMVar
+  , putMVar
+  , rtsSupportsBoundThreads
+  , takeMVar
+  , yield
+  )
 import qualified Control.Exception as E
-import Control.Monad (forM_)
+import Control.Monad (forM, forM_, replicateM_)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.Map.Strict as Map
@@ -57,6 +66,23 @@ writeKV
 writeKV env kvs = L.withWriteTxn env $ \txn -> do
   dbi <- L.openDbi txn Nothing True
   forM_ kvs $ \(k, v) -> L.put txn dbi k v
+
+readKey :: L.Env -> BS.ByteString -> IO (Maybe BS.ByteString)
+readKey env k = L.withReadTxn env $ \txn -> do
+  dbi <- L.openDbi txn Nothing False
+  L.get txn dbi k
+
+-- | Run each action in its own forkIO thread and wait for all of
+--   them, rethrowing the first failure.
+forkAll :: [IO ()] -> IO ()
+forkAll acts = do
+  dones <- forM acts $ \act -> do
+    done <- newEmptyMVar
+    _ <- forkIO $
+      (E.try act :: IO (Either E.SomeException ())) >>= putMVar done
+    pure done
+  rs <- mapM takeMVar dones
+  either E.throwIO pure (sequence_ rs)
 
 -- unit tests -----------------------------------------------------------------
 
@@ -149,6 +175,57 @@ unitTests = testGroup "unit"
         case r of
           Left (L.LMDBOther 22 _) -> pure () -- EINVAL
           _ -> assertFailure "expected EINVAL"
+
+  , testCase "read txns nest" $
+      withTmpEnv flags $ \env -> do
+        writeKV env [("k", "v")]
+        v <- L.withReadTxn env $ \_ -> readKey env "k"
+        v @?= Just "v"
+
+  , testCase "concurrent readers see their own snapshots" $
+      withTmpEnv flags $ \env -> do
+        writeKV env [("k", "old")]
+        entered <- newEmptyMVar
+        written <- newEmptyMVar
+        seen    <- newEmptyMVar
+        forkAll
+          [ L.withReadTxn env $ \txn -> do
+              dbi <- L.openDbi txn Nothing False
+              putMVar entered ()
+              takeMVar written
+              L.get txn dbi "k" >>= putMVar seen
+          , do takeMVar entered
+               -- a second reader, while the first is live
+               old <- readKey env "k"
+               old @?= Just "old"
+               writeKV env [("k", "new")]
+               putMVar written ()
+          ]
+        stale <- takeMVar seen
+        stale @?= Just "old"
+        fresh <- readKey env "k"
+        fresh @?= Just "new"
+
+  , testCase "concurrent writers serialize" $
+      withTmpEnv flags { L.envNoSync = True } $ \env -> do
+        let bump = L.withWriteTxn env $ \txn -> do
+              dbi <- L.openDbi txn Nothing True
+              n <- maybe 0 (maybe 0 fst . BSC.readInt)
+                     <$> L.get txn dbi "n"
+              yield -- invite another writer in mid-txn
+              L.put txn dbi "n" (BSC.pack (show (n + 1)))
+        forkAll (replicate 8 (replicateM_ 50 bump))
+        n <- readKey env "n"
+        n @?= Just "400"
+
+  , testCase "write txns run bound where the RTS allows" $
+      withTmpEnv flags $ \env -> do
+        bound <- newEmptyMVar
+        forkAll
+          [ L.withWriteTxn env (\_ -> isCurrentThreadBound)
+              >>= putMVar bound ]
+        b <- takeMVar bound
+        b @?= rtsSupportsBoundThreads
 
   , testCase "cursor walks keys in ascending order" $
       withTmpEnv flags $ \env -> do
