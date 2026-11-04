@@ -127,6 +127,29 @@ unitTests = testGroup "unit"
           L.get txn dbi "k"
         v @?= Just "v"
 
+  , testCase "dbi name is used exactly as given" $
+      withTmpEnv flags $ \env -> do
+        -- a slice: the bytes after it are not a NUL terminator
+        L.withWriteTxn env $ \txn -> do
+          _ <- L.openDbi txn (Just (BS.take 3 "foobar")) True
+          pure ()
+        r <- E.try $ L.withReadTxn env $ \txn ->
+          L.openDbi txn (Just "foobar") False
+        case r of
+          Left L.LMDBNotFound -> pure ()
+          _ -> assertFailure "opened a database that was never created"
+        L.withReadTxn env $ \txn -> do
+          _ <- L.openDbi txn (Just "foo") False
+          pure ()
+
+  , testCase "dbi name containing NUL is rejected" $
+      withTmpEnv flags $ \env -> do
+        r <- E.try $ L.withWriteTxn env $ \txn ->
+          L.openDbi txn (Just "foo\0bar") True
+        case r of
+          Left (L.LMDBOther 22 _) -> pure () -- EINVAL
+          _ -> assertFailure "expected EINVAL"
+
   , testCase "cursor walks keys in ascending order" $
       withTmpEnv flags $ \env -> do
         let kvs = [ (BSC.pack [c], BSC.pack [c])

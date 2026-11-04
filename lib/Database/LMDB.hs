@@ -67,6 +67,7 @@ import Control.Exception
   (Exception, bracket, mask, onException, throwIO)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Unsafe as BU
+import Foreign.C.Error (Errno(..), eINVAL)
 import Foreign.C.String (peekCString, withCString)
 import Foreign.C.Types (CInt, CSize, CUInt)
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
@@ -173,6 +174,13 @@ check 0 = pure ()
 check c = throwLmdb c
 {-# INLINE check #-}
 
+-- Reject an argument before it reaches LMDB, with the EINVAL LMDB
+-- itself would use.
+invalid :: String -> IO a
+invalid msg = throwIO (LMDBOther (fromIntegral e) msg)
+  where
+    Errno e = eINVAL
+
 -- environment lifecycle ------------------------------------------------------
 
 -- | Open an LMDB environment at the given path. The path must already
@@ -257,7 +265,9 @@ openDbi (Txn txnp) mname create = alloca $ \pp -> do
         Dbi <$> peek pp
   case mname of
     Nothing -> go nullPtr
-    Just nm -> BU.unsafeUseAsCString nm go
+    Just nm
+      | BS.elem 0 nm -> invalid "openDbi: database name contains NUL"
+      | otherwise    -> BS.useAsCString nm go
 
 -- bytestring <-> MDB_val helpers --------------------------------------------
 
