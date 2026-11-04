@@ -89,10 +89,13 @@ benchmark lmdb-bench
   main-is:             Main.hs
   ghc-options:
       -rtsopts -O2 -Wall
+  if flag(llvm)
+    ghc-options: -fllvm
   build-depends:
       base
     , bytestring
     , criterion
+    , deepseq
     , directory
     , filepath
     , ppad-lmdb
@@ -109,6 +112,7 @@ benchmark lmdb-weigh
   build-depends:
       base
     , bytestring
+    , deepseq
     , directory
     , filepath
     , ppad-lmdb
