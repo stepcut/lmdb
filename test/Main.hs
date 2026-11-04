@@ -10,11 +10,11 @@ import qualified Data.Map.Strict as Map
 import qualified Database.LMDB as L
 import System.Directory
   ( createDirectory
-  , doesDirectoryExist
   , getTemporaryDirectory
   , removeDirectoryRecursive
   )
 import System.FilePath ((</>))
+import System.IO.Error (isAlreadyExistsError)
 import Test.Tasty
 import Test.Tasty.HUnit
 import Test.Tasty.QuickCheck as QC
@@ -28,17 +28,22 @@ main = defaultMain $ testGroup "ppad-lmdb"
 -- helpers --------------------------------------------------------------------
 
 -- | Run an action against a fresh temporary db directory. The
---   directory is created (clean) before the action and removed after.
+--   directory is unique to the call, so tests may run concurrently,
+--   and is removed afterwards even if the action throws.
 withTmpEnv :: L.EnvFlags -> (L.Env -> IO a) -> IO a
 withTmpEnv envFlags k = do
   tmpRoot <- getTemporaryDirectory
-  let dir = tmpRoot </> "ppad-lmdb-test"
-  exists <- doesDirectoryExist dir
-  if exists then removeDirectoryRecursive dir else pure ()
-  createDirectory dir
-  result <- L.withEnv dir envFlags k
-  removeDirectoryRecursive dir
-  pure result
+  E.bracket (fresh tmpRoot (0 :: Int)) removeDirectoryRecursive $ \dir ->
+    L.withEnv dir envFlags k
+  where
+    fresh root n = do
+      let dir = root </> ("ppad-lmdb-test-" ++ show n)
+      r <- E.try (createDirectory dir)
+      case r of
+        Right () -> pure dir
+        Left e
+          | isAlreadyExistsError e -> fresh root (n + 1)
+          | otherwise              -> E.throwIO e
 
 -- shared bigger map for tests
 flags :: L.EnvFlags
