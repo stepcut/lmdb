@@ -71,10 +71,10 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Unsafe as BU
 import Foreign.C.Error (Errno(..), eINVAL)
 import Foreign.C.String (CString, peekCString, withCString)
-import Foreign.C.Types (CInt, CSize, CUInt)
+import Foreign.C.Types (CChar, CInt, CSize, CUInt)
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
 import Foreign.Ptr (Ptr, nullPtr, plusPtr)
-import Foreign.Storable (peek, peekByteOff, pokeByteOff)
+import Foreign.Storable (peek, peekByteOff, pokeByteOff, sizeOf)
 import Database.LMDB.Internal
 
 -- handles --------------------------------------------------------------------
@@ -321,24 +321,34 @@ withName (Just nm) k
 
 -- bytestring <-> MDB_val helpers --------------------------------------------
 
--- An MDB_val is two words: a CSize length at offset 0, a payload Ptr
--- at offset 8 (on 64-bit). We poke fields directly rather than going
--- through the Storable instance so hot paths don't depend on it being
--- inlined.
+-- An MDB_val is a size_t length followed by a data pointer, each one
+-- word wide on every GHC target. We poke fields directly rather than
+-- going through the Storable instance so hot paths don't depend on it
+-- being inlined.
+
+-- Offset of an MDB_val's data pointer, and the size of an MDB_val.
+valData, valSize :: Int
+valData = sizeOf (nullPtr :: Ptr ())
+valSize = 2 * valData
+
+pokeVal :: Ptr MDB_val -> Ptr CChar -> Int -> IO ()
+pokeVal vp p n = do
+  pokeByteOff vp 0 (fromIntegral n :: CSize)
+  pokeByteOff vp valData p
+{-# INLINE pokeVal #-}
 
 withBSAsVal :: BS.ByteString -> (Ptr MDB_val -> IO a) -> IO a
 withBSAsVal bs k =
   BU.unsafeUseAsCStringLen bs $ \(p, n) ->
-  allocaBytes 16 $ \vp -> do
-    pokeByteOff vp 0 (fromIntegral n :: CSize)
-    pokeByteOff vp 8 p
+  allocaBytes valSize $ \vp -> do
+    pokeVal vp p n
     k vp
 {-# INLINE withBSAsVal #-}
 
 peekVal :: Ptr MDB_val -> IO BS.ByteString
 peekVal vp = do
   sz <- peekByteOff vp 0 :: IO CSize
-  pd <- peekByteOff vp 8
+  pd <- peekByteOff vp valData
   BS.packCStringLen (pd, fromIntegral sz)
 {-# INLINE peekVal #-}
 
@@ -359,10 +369,9 @@ get
   -> IO (Maybe BS.ByteString)    -- ^ value, if present
 get (Txn txnp) (Dbi dbi) k =
   BU.unsafeUseAsCStringLen k $ \(kdata, klen) ->
-  allocaBytes 32 $ \kp -> do
-    let !vp = kp `plusPtr` 16
-    pokeByteOff kp 0 (fromIntegral klen :: CSize)
-    pokeByteOff kp 8 kdata
+  allocaBytes (2 * valSize) $ \kp -> do
+    let !vp = kp `plusPtr` valSize
+    pokeVal kp kdata klen
     code <- mdb_get txnp dbi kp vp
     if   code == _MDB_NOTFOUND
     then pure Nothing
@@ -383,12 +392,10 @@ put
 put (Txn txnp) (Dbi dbi) k v =
   BU.unsafeUseAsCStringLen k $ \(kdata, klen) ->
   BU.unsafeUseAsCStringLen v $ \(vdata, vlen) ->
-  allocaBytes 32 $ \kp -> do
-    let !vp = kp `plusPtr` 16
-    pokeByteOff kp 0 (fromIntegral klen :: CSize)
-    pokeByteOff kp 8 kdata
-    pokeByteOff vp 0 (fromIntegral vlen :: CSize)
-    pokeByteOff vp 8 vdata
+  allocaBytes (2 * valSize) $ \kp -> do
+    let !vp = kp `plusPtr` valSize
+    pokeVal kp kdata klen
+    pokeVal vp vdata vlen
     check =<< mdb_put txnp dbi kp vp 0
 {-# INLINE put #-}
 
@@ -426,15 +433,15 @@ withCursor (Txn txnp) (Dbi dbi) act = bracket open' mdb_cursor_close use'
       peek pp
     use' p = act (Cursor p)
 
--- Scan-position helper (no input key): one 32-byte buffer for both
--- output MDB_vals.
+-- Scan-position helper (no input key): one buffer for both output
+-- MDB_vals.
 cursorMove
   :: Cursor s
   -> CInt              -- MDB_cursor_op
   -> IO (Maybe (BS.ByteString, BS.ByteString))
 cursorMove (Cursor cp) op =
-  allocaBytes 32 $ \kp -> do
-    let !vp = kp `plusPtr` 16
+  allocaBytes (2 * valSize) $ \kp -> do
+    let !vp = kp `plusPtr` valSize
     code <- mdb_cursor_get cp kp vp op
     if   code == _MDB_NOTFOUND
     then pure Nothing
@@ -483,10 +490,9 @@ cursorSeek
   -> IO (Maybe (BS.ByteString, BS.ByteString))
 cursorSeek (Cursor cp) k =
   BU.unsafeUseAsCStringLen k $ \(kdata, klen) ->
-  allocaBytes 32 $ \kp -> do
-    let !vp = kp `plusPtr` 16
-    pokeByteOff kp 0 (fromIntegral klen :: CSize)
-    pokeByteOff kp 8 kdata
+  allocaBytes (2 * valSize) $ \kp -> do
+    let !vp = kp `plusPtr` valSize
+    pokeVal kp kdata klen
     code <- mdb_cursor_get cp kp vp _MDB_SET_RANGE
     if   code == _MDB_NOTFOUND
     then pure Nothing
