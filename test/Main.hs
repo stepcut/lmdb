@@ -255,6 +255,21 @@ unitTests = testGroup "unit"
         b <- takeMVar bound
         b @?= rtsSupportsBoundThreads
 
+  , testCase "open rejects out-of-range flags" $
+      forM_ [ flags { L.envMapSize = -1 }
+            , flags { L.envMaxDbs  = -1 }
+            , flags { L.envMaxDbs  = 2 ^ (32 :: Int) }
+            ] $ \bad -> do
+        r <- E.try (withTmpEnv bad (\_ -> pure ()))
+        case r of
+          Left (L.LMDBOther 22 _) -> pure () -- EINVAL
+          _ -> assertFailure ("expected EINVAL for " ++ show bad)
+
+  , testCase "sync flushes a no-sync env" $
+      withTmpDb flags { L.envNoSync = True } $ \env dbi -> do
+        writeKV env dbi [("k", "v")]
+        L.sync env
+
   , testCase "cursor walks keys in ascending order" $
       withTmpDb flags $ \env dbi -> do
         let kvs = [ (BSC.pack [c], BSC.pack [c])

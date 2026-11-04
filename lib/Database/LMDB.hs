@@ -21,9 +21,20 @@
 -- level via a phantom parameter on 'Txn', so using a write primitive
 -- (e.g. 'put') on a read transaction is a compile-time error.
 --
--- Most operations throw 'LMDBException' on error. 'get' and 'del' are
--- the exceptions: they map a missing key onto 'Nothing' and 'False'
--- respectively, since absence is normal control flow.
+-- Most operations throw 'LMDBException' on error. Lookups ('get' and
+-- the cursor functions) and 'del' are the exceptions: they report a
+-- missing key as 'Nothing' or 'False', since absence is normal control
+-- flow.
+--
+-- Transactions may be used from any thread, under either RTS; see
+-- 'withReadTxn' and 'withWriteTxn' for the details.
+--
+-- Handles are not checked for validity. A 'Txn' or 'Cursor' is valid
+-- only within the bracket that supplied it, and a 'Dbi' only until its
+-- 'Env' is closed; an 'Env' must be closed at most once, after its
+-- transactions have ended. Using a handle outside those bounds is
+-- undefined behaviour. As LMDB requires, a process must not have the
+-- same environment open twice at once.
 
 module Database.LMDB (
   -- * Environments
@@ -33,6 +44,7 @@ module Database.LMDB (
   , open
   , close
   , withEnv
+  , sync
 
   -- * Transactions
   , Txn
@@ -93,13 +105,15 @@ data RW
 
 -- | A transaction. The phantom @s@ distinguishes 'RO' from 'RW' so
 --   that write operations refuse to type-check against read-only
---   transactions.
+--   transactions. Valid only within the 'withReadTxn' or
+--   'withWriteTxn' call that supplied it.
 newtype Txn s = Txn (Ptr MDB_txn)
 
 -- | A database handle, valid until its 'Env' is closed.
 newtype Dbi = Dbi MDB_dbi
 
--- | A cursor for range-scanning a 'Dbi'.
+-- | A cursor for range-scanning a 'Dbi'. Valid only within the
+--   'withCursor' call that supplied it.
 newtype Cursor s = Cursor (Ptr MDB_cursor)
 
 -- environment flags ----------------------------------------------------------
@@ -118,9 +132,10 @@ data EnvFlags = EnvFlags
   , envReadOnly :: !Bool
     -- ^ open the environment read-only.
   , envNoSync   :: !Bool
-    -- ^ skip @fsync@ at commit time. Faster, but a crash may lose
-    --   the last transaction. The database remains internally
-    --   consistent.
+    -- ^ skip @fsync@ at commit time. Faster, but an OS crash or power
+    --   loss may undo the most recent commits, and corrupt the
+    --   database unless the filesystem preserves write order. A
+    --   process crash loses nothing. Use 'sync' to flush explicitly.
   } deriving Show
 
 -- | Default 'EnvFlags': 10 MiB map, one database, directory layout,
@@ -152,9 +167,10 @@ envFlagBits EnvFlags { envNoSubdir = nsd, envReadOnly = ro, envNoSync = ns } =
 --   raw error code plus the message from @mdb_strerror@.
 data LMDBException
   = LMDBKeyExist
-  | LMDBNotFound          -- ^ Only seen via "Database.LMDB.Internal";
-                          --   the safe layer maps this to 'Nothing'
-                          --   or 'False' instead of throwing.
+  | LMDBNotFound          -- ^ Thrown by 'openDbi' for a missing named
+                          --   database. Lookups, cursor moves and
+                          --   'del' report absence as 'Nothing' or
+                          --   'False' instead.
   | LMDBMapFull
   | LMDBCorrupted
   | LMDBPanic
@@ -194,11 +210,13 @@ invalid msg = throwIO (LMDBOther (fromIntegral e) msg)
 --   exist (as a directory unless 'envNoSubdir' is set, in which case
 --   the file's parent directory must exist).
 --
---   Throws 'LMDBException' on failure.
+--   Throws 'LMDBException' on failure, including for a negative
+--   'envMapSize' or an out-of-range 'envMaxDbs'.
 --
 --   >>> env <- open "/tmp/mydb" defaultEnvFlags { envNoSubdir = True }
 open :: FilePath -> EnvFlags -> IO Env
 open path flags = do
+  checkFlags flags
   lock <- newMVar ()
   mask $ \restore -> do
     envp <- alloca $ \pp -> do
@@ -214,8 +232,16 @@ open path flags = do
         check =<< mdb_env_open envp cpath (envFlagBits flags) 0o644
     pure env
 
--- | Close an environment. Must not be called while transactions are
---   live.
+-- Reject values that would wrap when converted to LMDB's types.
+checkFlags :: EnvFlags -> IO ()
+checkFlags EnvFlags { envMapSize = sz, envMaxDbs = dbs }
+  | sz < 0 = invalid "open: negative envMapSize"
+  | dbs < 0 || toInteger dbs > toInteger (maxBound :: MDB_dbi) =
+      invalid "open: envMaxDbs out of range"
+  | otherwise = pure ()
+
+-- | Close an environment. Must be called at most once, after all of
+--   its transactions have ended.
 close :: Env -> IO ()
 close (Env envp _) = mdb_env_close envp
 
@@ -225,6 +251,13 @@ close (Env envp _) = mdb_env_close envp
 --   >>> withEnv "/tmp/mydb" defaultEnvFlags $ \env -> ...
 withEnv :: FilePath -> EnvFlags -> (Env -> IO a) -> IO a
 withEnv path flags = bracket (open path flags) close
+
+-- | Flush the environment's buffers to disk. Commits already do so
+--   unless 'envNoSync' is set.
+--
+--   >>> sync env
+sync :: Env -> IO ()
+sync (Env envp _) = check =<< mdb_env_sync envp 1
 
 -- transactions ---------------------------------------------------------------
 
