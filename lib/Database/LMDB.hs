@@ -29,6 +29,11 @@
 -- Transactions may be used from any thread, under either RTS; see
 -- 'withReadTxn' and 'withWriteTxn' for the details.
 --
+-- Lookups, writes and cursor moves are unsafe foreign calls, for
+-- speed. On a database much larger than memory, a page fault in one
+-- stalls garbage collection under the threaded RTS until the read
+-- completes.
+--
 -- Handles are not checked for validity. A 'Txn' or 'Cursor' is valid
 -- only within the bracket that supplied it, and a 'Dbi' only until its
 -- 'Env' is closed; an 'Env' must be closed at most once, after its

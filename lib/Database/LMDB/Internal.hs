@@ -184,6 +184,14 @@ _MDB_BAD_DBI          = -30780
 
 -- foreign imports ------------------------------------------------------------
 
+-- The key-value and cursor calls are unsafe: they are short and don't
+-- block, so skipping the safe-call overhead (roughly 100ns a call) is
+-- worthwhile. The cost is that an unsafe call can't be descheduled: a
+-- page fault on data not yet in memory stalls the calling capability,
+-- and under the threaded RTS any GC waiting on it, until the read
+-- completes. Calls that may block for long (txn begin and commit,
+-- environment setup) remain safe.
+
 -- environment lifecycle
 
 foreign import capi "lmdb.h mdb_env_create"
@@ -236,11 +244,11 @@ foreign import capi "lmdb.h mdb_dbi_close"
 
 -- key-value ops
 
-foreign import capi "lmdb.h mdb_get"
+foreign import capi unsafe "lmdb.h mdb_get"
   mdb_get
     :: Ptr MDB_txn -> MDB_dbi -> Ptr MDB_val -> Ptr MDB_val -> IO CInt
 
-foreign import capi "lmdb.h mdb_put"
+foreign import capi unsafe "lmdb.h mdb_put"
   mdb_put
     :: Ptr MDB_txn
     -> MDB_dbi
@@ -249,7 +257,7 @@ foreign import capi "lmdb.h mdb_put"
     -> CUInt            -- flags
     -> IO CInt
 
-foreign import capi "lmdb.h mdb_del"
+foreign import capi unsafe "lmdb.h mdb_del"
   mdb_del
     :: Ptr MDB_txn
     -> MDB_dbi
@@ -259,14 +267,14 @@ foreign import capi "lmdb.h mdb_del"
 
 -- cursors
 
-foreign import capi "lmdb.h mdb_cursor_open"
+foreign import capi unsafe "lmdb.h mdb_cursor_open"
   mdb_cursor_open
     :: Ptr MDB_txn -> MDB_dbi -> Ptr (Ptr MDB_cursor) -> IO CInt
 
-foreign import capi "lmdb.h mdb_cursor_close"
+foreign import capi unsafe "lmdb.h mdb_cursor_close"
   mdb_cursor_close :: Ptr MDB_cursor -> IO ()
 
-foreign import capi "lmdb.h mdb_cursor_get"
+foreign import capi unsafe "lmdb.h mdb_cursor_get"
   mdb_cursor_get
     :: Ptr MDB_cursor
     -> Ptr MDB_val      -- key (in/out)
