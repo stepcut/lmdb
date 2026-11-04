@@ -60,35 +60,38 @@ Current benchmark figures on an M4 Silicon MacBook Air look like (use
 `cabal bench` to run the benchmark suite):
 
 ```
-  benchmarking put/1k inserts (one txn)
-  time                 559.5 μs   (557.5 μs .. 562.0 μs)
+  benchmarking put/1k overwrites (one txn)
+  time                 310.2 μs   (307.7 μs .. 313.2 μs)
                        1.000 R²   (0.999 R² .. 1.000 R²)
-  mean                 561.8 μs   (559.6 μs .. 567.0 μs)
-  std dev              11.34 μs   (5.445 μs .. 21.32 μs)
+  mean                 309.5 μs   (308.3 μs .. 311.2 μs)
+  std dev              4.826 μs   (3.832 μs .. 6.495 μs)
 
-  benchmarking put/10k inserts (one txn)
-  time                 4.026 ms   (4.016 ms .. 4.037 ms)
+  benchmarking put/10k overwrites (one txn)
+  time                 1.558 ms   (1.552 ms .. 1.565 ms)
                        1.000 R²   (1.000 R² .. 1.000 R²)
-  mean                 4.013 ms   (4.005 ms .. 4.022 ms)
-  std dev              26.80 μs   (22.08 μs .. 36.75 μs)
+  mean                 1.559 ms   (1.555 ms .. 1.565 ms)
+  std dev              15.19 μs   (10.05 μs .. 26.05 μs)
 
   benchmarking get/1k random hits
-  time                 307.1 μs   (306.3 μs .. 308.1 μs)
-                       1.000 R²   (1.000 R² .. 1.000 R²)
-  mean                 308.0 μs   (307.3 μs .. 309.4 μs)
-  std dev              3.368 μs   (1.893 μs .. 5.357 μs)
+  time                 191.4 μs   (187.7 μs .. 197.4 μs)
+                       0.996 R²   (0.992 R² .. 0.999 R²)
+  mean                 192.3 μs   (190.2 μs .. 195.4 μs)
+  std dev              8.446 μs   (5.533 μs .. 14.14 μs)
+  variance introduced by outliers: 43% (moderately inflated)
 
   benchmarking get/10k random hits
-  time                 2.882 ms   (2.872 ms .. 2.893 ms)
-                       1.000 R²   (1.000 R² .. 1.000 R²)
-  mean                 2.884 ms   (2.879 ms .. 2.889 ms)
-  std dev              16.25 μs   (13.40 μs .. 21.54 μs)
+  time                 1.882 ms   (1.863 ms .. 1.902 ms)
+                       0.999 R²   (0.999 R² .. 0.999 R²)
+  mean                 1.891 ms   (1.878 ms .. 1.905 ms)
+  std dev              46.24 μs   (39.46 μs .. 60.16 μs)
+  variance introduced by outliers: 11% (moderately inflated)
 
   benchmarking cursor/scan 10k entries
-  time                 1.249 ms   (1.245 ms .. 1.258 ms)
-                       0.999 R²   (0.996 R² .. 1.000 R²)
-  mean                 1.251 ms   (1.245 ms .. 1.281 ms)
-  std dev              35.00 μs   (5.595 μs .. 82.99 μs)
+  time                 302.7 μs   (300.2 μs .. 305.1 μs)
+                       1.000 R²   (0.999 R² .. 1.000 R²)
+  mean                 304.3 μs   (302.6 μs .. 306.1 μs)
+  std dev              5.916 μs   (5.067 μs .. 7.345 μs)
+  variance introduced by outliers: 12% (moderately inflated)
 ```
 
 ## Documentation
