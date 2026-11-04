@@ -21,9 +21,25 @@
 -- level via a phantom parameter on 'Txn', so using a write primitive
 -- (e.g. 'put') on a read transaction is a compile-time error.
 --
--- Most operations throw 'LMDBException' on error. 'get' and 'del' are
--- the exceptions: they map a missing key onto 'Nothing' and 'False'
--- respectively, since absence is normal control flow.
+-- Most operations throw 'LMDBException' on error. Lookups ('get' and
+-- the cursor functions) and 'del' are the exceptions: they report a
+-- missing key as 'Nothing' or 'False', since absence is normal control
+-- flow.
+--
+-- Transactions may be used from any thread, under either RTS; see
+-- 'withReadTxn' and 'withWriteTxn' for the details.
+--
+-- Lookups, writes and cursor moves are unsafe foreign calls, for
+-- speed. On a database much larger than memory, a page fault in one
+-- stalls garbage collection under the threaded RTS until the read
+-- completes.
+--
+-- Handles are not checked for validity. A 'Txn' or 'Cursor' is valid
+-- only within the bracket that supplied it, and a 'Dbi' only until its
+-- 'Env' is closed; an 'Env' must be closed at most once, after its
+-- transactions have ended. Using a handle outside those bounds is
+-- undefined behaviour. As LMDB requires, a process must not have the
+-- same environment open twice at once.
 
 module Database.LMDB (
   -- * Environments
@@ -33,6 +49,7 @@ module Database.LMDB (
   , open
   , close
   , withEnv
+  , sync
 
   -- * Transactions
   , Txn
@@ -63,22 +80,27 @@ module Database.LMDB (
   , LMDBException(..)
   ) where
 
+import Control.Concurrent (rtsSupportsBoundThreads, runInBoundThread)
+import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Exception
-  ( Exception, bracket, bracketOnError, mask, onException, throwIO)
+  (Exception, bracket, mask, onException, throwIO)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Unsafe as BU
-import Foreign.C.String (peekCString, withCString)
-import Foreign.C.Types (CInt, CSize, CUInt)
+import Foreign.C.Error (Errno(..), eINVAL)
+import Foreign.C.String (CString, peekCString, withCString)
+import Foreign.C.Types (CChar, CInt, CSize, CUInt)
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
 import Foreign.Ptr (Ptr, nullPtr, plusPtr)
-import Foreign.Storable (peek, peekByteOff, pokeByteOff)
+import Foreign.Storable (peek, peekByteOff, pokeByteOff, sizeOf)
 import Database.LMDB.Internal
 
 -- handles --------------------------------------------------------------------
 
 -- | An LMDB environment. Roughly, an open database file (or, with
 --   'envNoSubdir' off, a directory containing one).
-newtype Env = Env (Ptr MDB_env)
+data Env = Env
+  {-# UNPACK #-} !(Ptr MDB_env)
+  {-# UNPACK #-} !(MVar ()) -- held for the duration of a write txn
 
 -- | Phantom tag for read-only transactions.
 data RO
@@ -88,13 +110,15 @@ data RW
 
 -- | A transaction. The phantom @s@ distinguishes 'RO' from 'RW' so
 --   that write operations refuse to type-check against read-only
---   transactions.
+--   transactions. Valid only within the 'withReadTxn' or
+--   'withWriteTxn' call that supplied it.
 newtype Txn s = Txn (Ptr MDB_txn)
 
--- | A database identifier within an 'Env'.
+-- | A database handle, valid until its 'Env' is closed.
 newtype Dbi = Dbi MDB_dbi
 
--- | A cursor for range-scanning a 'Dbi'.
+-- | A cursor for range-scanning a 'Dbi'. Valid only within the
+--   'withCursor' call that supplied it.
 newtype Cursor s = Cursor (Ptr MDB_cursor)
 
 -- environment flags ----------------------------------------------------------
@@ -113,9 +137,10 @@ data EnvFlags = EnvFlags
   , envReadOnly :: !Bool
     -- ^ open the environment read-only.
   , envNoSync   :: !Bool
-    -- ^ skip @fsync@ at commit time. Faster, but a crash may lose
-    --   the last transaction. The database remains internally
-    --   consistent.
+    -- ^ skip @fsync@ at commit time. Faster, but an OS crash or power
+    --   loss may undo the most recent commits, and corrupt the
+    --   database unless the filesystem preserves write order. A
+    --   process crash loses nothing. Use 'sync' to flush explicitly.
   } deriving Show
 
 -- | Default 'EnvFlags': 10 MiB map, one database, directory layout,
@@ -132,9 +157,12 @@ defaultEnvFlags = EnvFlags
   , envNoSync   = False
   }
 
+-- MDB_NOTLS is always set: GHC multiplexes Haskell threads over OS
+-- threads, so reader slots must belong to txns rather than threads.
 envFlagBits :: EnvFlags -> CUInt
 envFlagBits EnvFlags { envNoSubdir = nsd, envReadOnly = ro, envNoSync = ns } =
-  (if nsd then _MDB_NOSUBDIR else 0)
+  _MDB_NOTLS
+    + (if nsd then _MDB_NOSUBDIR else 0)
     + (if ro then _MDB_RDONLY   else 0)
     + (if ns then _MDB_NOSYNC   else 0)
 
@@ -144,9 +172,10 @@ envFlagBits EnvFlags { envNoSubdir = nsd, envReadOnly = ro, envNoSync = ns } =
 --   raw error code plus the message from @mdb_strerror@.
 data LMDBException
   = LMDBKeyExist
-  | LMDBNotFound          -- ^ Only seen via "Database.LMDB.Internal";
-                          --   the safe layer maps this to 'Nothing'
-                          --   or 'False' instead of throwing.
+  | LMDBNotFound          -- ^ Thrown by 'openDbi' for a missing named
+                          --   database. Lookups, cursor moves and
+                          --   'del' report absence as 'Nothing' or
+                          --   'False' instead.
   | LMDBMapFull
   | LMDBCorrupted
   | LMDBPanic
@@ -173,34 +202,53 @@ check 0 = pure ()
 check c = throwLmdb c
 {-# INLINE check #-}
 
+-- Reject an argument before it reaches LMDB, with the EINVAL LMDB
+-- itself would use.
+invalid :: String -> IO a
+invalid msg = throwIO (LMDBOther (fromIntegral e) msg)
+  where
+    Errno e = eINVAL
+
 -- environment lifecycle ------------------------------------------------------
 
 -- | Open an LMDB environment at the given path. The path must already
 --   exist (as a directory unless 'envNoSubdir' is set, in which case
 --   the file's parent directory must exist).
 --
---   Throws 'LMDBException' on failure.
+--   Throws 'LMDBException' on failure, including for a negative
+--   'envMapSize' or an out-of-range 'envMaxDbs'.
 --
 --   >>> env <- open "/tmp/mydb" defaultEnvFlags { envNoSubdir = True }
 open :: FilePath -> EnvFlags -> IO Env
-open path flags = mask $ \restore -> do
-  envp <- alloca $ \pp -> do
-    check =<< mdb_env_create pp
-    peek pp
-  let env = Env envp
-  flip onException (close env) . restore $ do
-    check =<< mdb_env_set_mapsize envp
-                  (fromIntegral (envMapSize flags))
-    check =<< mdb_env_set_maxdbs envp
-                  (fromIntegral (envMaxDbs flags))
-    withCString path $ \cpath ->
-      check =<< mdb_env_open envp cpath (envFlagBits flags) 0o644
-  pure env
+open path flags = do
+  checkFlags flags
+  lock <- newMVar ()
+  mask $ \restore -> do
+    envp <- alloca $ \pp -> do
+      check =<< mdb_env_create pp
+      peek pp
+    let env = Env envp lock
+    flip onException (close env) . restore $ do
+      check =<< mdb_env_set_mapsize envp
+                    (fromIntegral (envMapSize flags))
+      check =<< mdb_env_set_maxdbs envp
+                    (fromIntegral (envMaxDbs flags))
+      withCString path $ \cpath ->
+        check =<< mdb_env_open envp cpath (envFlagBits flags) 0o644
+    pure env
 
--- | Close an environment. Must not be called while transactions are
---   live.
+-- Reject values that would wrap when converted to LMDB's types.
+checkFlags :: EnvFlags -> IO ()
+checkFlags EnvFlags { envMapSize = sz, envMaxDbs = dbs }
+  | sz < 0 = invalid "open: negative envMapSize"
+  | dbs < 0 || toInteger dbs > toInteger (maxBound :: MDB_dbi) =
+      invalid "open: envMaxDbs out of range"
+  | otherwise = pure ()
+
+-- | Close an environment. Must be called at most once, after all of
+--   its transactions have ended.
 close :: Env -> IO ()
-close (Env envp) = mdb_env_close envp
+close (Env envp _) = mdb_env_close envp
 
 -- | Bracketed environment lifecycle: 'open' the environment, run the
 --   action, 'close' on exit (including async exceptions).
@@ -209,81 +257,136 @@ close (Env envp) = mdb_env_close envp
 withEnv :: FilePath -> EnvFlags -> (Env -> IO a) -> IO a
 withEnv path flags = bracket (open path flags) close
 
+-- | Flush the environment's buffers to disk. Commits already do so
+--   unless 'envNoSync' is set.
+--
+--   >>> sync env
+sync :: Env -> IO ()
+sync (Env envp _) = check =<< mdb_env_sync envp 1
+
 -- transactions ---------------------------------------------------------------
 
 beginTxn :: Env -> CUInt -> IO (Ptr MDB_txn)
-beginTxn (Env envp) flags = alloca $ \pp -> do
+beginTxn (Env envp _) flags = alloca $ \pp -> do
   check =<< mdb_txn_begin envp nullPtr flags pp
   peek pp
 
 -- | Run an action in a read-only transaction. The transaction is
 --   aborted on exit; read transactions have no work to commit.
 --
+--   Read transactions don't wait on writers. They may be nested, or
+--   run from any number of threads at once, up to LMDB's limit of
+--   126 concurrent readers.
+--
 --   >>> withReadTxn env $ \txn -> ...
 withReadTxn :: Env -> (Txn RO -> IO a) -> IO a
-withReadTxn env act = bracketOnError
-  (beginTxn env _MDB_RDONLY)
-  mdb_txn_abort
-  (\txnp -> do
-      r <- act (Txn txnp)
-      mdb_txn_abort txnp
-      pure r)
+withReadTxn env act =
+  bracket (beginTxn env _MDB_RDONLY) mdb_txn_abort (act . Txn)
 
 -- | Run an action in a read-write transaction. Commits if the action
 --   returns normally; aborts on exception.
 --
+--   Write transactions are serialized: one waits for any other in
+--   progress to finish. They must not be nested.
+--
+--   LMDB requires a write transaction to begin and end on the same
+--   OS thread. Under the threaded RTS, if the calling thread is
+--   unbound, the action therefore runs in a temporary bound thread
+--   (see 'Control.Concurrent.runInBoundThread'), and asynchronous
+--   exceptions thrown to the caller are deferred until the
+--   transaction has ended.
+--
 --   >>> withWriteTxn env $ \txn -> ...
 withWriteTxn :: Env -> (Txn RW -> IO a) -> IO a
-withWriteTxn env act = bracketOnError
-  (beginTxn env 0)
-  mdb_txn_abort
-  (\txnp -> do
-      r <- act (Txn txnp)
-      check =<< mdb_txn_commit txnp
-      pure r)
+withWriteTxn env act = locked env 0 (act . Txn)
+
+-- Run a txn under the env lock, committing if the action returns
+-- normally and aborting if it throws.
+locked :: Env -> CUInt -> (Ptr MDB_txn -> IO a) -> IO a
+locked env@(Env _ lock) flags act =
+  -- writers queue on the lock, not on LMDB's own mutex, which would
+  -- block an OS thread: under the non-threaded RTS, the only one
+  withMVar lock $ \_ -> pinned $ mask $ \restore -> do
+    txnp <- beginTxn env flags
+    r <- restore (act txnp) `onException` mdb_txn_abort txnp
+    -- the commit runs masked, and must not be followed by an abort:
+    -- mdb_txn_commit ends the txn whether or not it succeeds
+    check =<< mdb_txn_commit txnp
+    pure r
+
+-- Run an action on a single OS thread. Under the non-threaded RTS,
+-- all Haskell code already does.
+pinned :: IO a -> IO a
+pinned act
+  | rtsSupportsBoundThreads = runInBoundThread act
+  | otherwise               = act
 
 -- databases ------------------------------------------------------------------
 
--- | Open a database within a transaction. Pass 'Nothing' for the
---   unnamed default database. If the @create@ flag is 'True', the
---   database is created if it does not already exist — and the
---   transaction must be a read-write transaction.
+-- | Open a database, in a transaction of its own. Pass 'Nothing' for
+--   the unnamed default database. If @create@ is 'True', the database
+--   is created if it does not already exist, which requires a
+--   writable environment; otherwise a missing named database throws
+--   'LMDBNotFound'.
 --
---   >>> dbi <- openDbi txn Nothing True
+--   The handle is valid until the 'Env' is closed. Open each database
+--   once, up front, and reuse the handle: a transaction that began
+--   before 'openDbi' returned can't use it. Like a write transaction,
+--   'openDbi' must not be called within 'withWriteTxn'.
+--
+--   >>> dbi <- openDbi env Nothing True
 openDbi
-  :: Txn s
+  :: Env
   -> Maybe BS.ByteString -- ^ database name; 'Nothing' for the default
   -> Bool                -- ^ create if not present
   -> IO Dbi
-openDbi (Txn txnp) mname create = alloca $ \pp -> do
-  let flags = if create then _MDB_CREATE else 0
-      go cstr = do
-        check =<< mdb_dbi_open txnp cstr flags pp
-        Dbi <$> peek pp
-  case mname of
-    Nothing -> go nullPtr
-    Just nm -> BU.unsafeUseAsCString nm go
+openDbi env mname create = withName mname $ \cname ->
+  -- LMDB forbids concurrent mdb_dbi_open calls, and keeps a handle
+  -- only once the txn that opened it commits; 'locked' ensures both
+  locked env txnFlags $ \txnp -> alloca $ \pp -> do
+    check =<< mdb_dbi_open txnp cname dbiFlags pp
+    Dbi <$> peek pp
+  where
+    (txnFlags, dbiFlags)
+      | create    = (0, _MDB_CREATE)
+      | otherwise = (_MDB_RDONLY, 0)
+
+withName :: Maybe BS.ByteString -> (CString -> IO a) -> IO a
+withName Nothing k = k nullPtr
+withName (Just nm) k
+  | BS.elem 0 nm = invalid "openDbi: database name contains NUL"
+  | otherwise    = BS.useAsCString nm k
 
 -- bytestring <-> MDB_val helpers --------------------------------------------
 
--- An MDB_val is two words: a CSize length at offset 0, a payload Ptr
--- at offset 8 (on 64-bit). We poke fields directly rather than going
--- through the Storable instance so hot paths don't depend on it being
--- inlined.
+-- An MDB_val is a size_t length followed by a data pointer, each one
+-- word wide on every GHC target. We poke fields directly rather than
+-- going through the Storable instance so hot paths don't depend on it
+-- being inlined.
+
+-- Offset of an MDB_val's data pointer, and the size of an MDB_val.
+valData, valSize :: Int
+valData = sizeOf (nullPtr :: Ptr ())
+valSize = 2 * valData
+
+pokeVal :: Ptr MDB_val -> Ptr CChar -> Int -> IO ()
+pokeVal vp p n = do
+  pokeByteOff vp 0 (fromIntegral n :: CSize)
+  pokeByteOff vp valData p
+{-# INLINE pokeVal #-}
 
 withBSAsVal :: BS.ByteString -> (Ptr MDB_val -> IO a) -> IO a
 withBSAsVal bs k =
   BU.unsafeUseAsCStringLen bs $ \(p, n) ->
-  allocaBytes 16 $ \vp -> do
-    pokeByteOff vp 0 (fromIntegral n :: CSize)
-    pokeByteOff vp 8 p
+  allocaBytes valSize $ \vp -> do
+    pokeVal vp p n
     k vp
 {-# INLINE withBSAsVal #-}
 
 peekVal :: Ptr MDB_val -> IO BS.ByteString
 peekVal vp = do
   sz <- peekByteOff vp 0 :: IO CSize
-  pd <- peekByteOff vp 8
+  pd <- peekByteOff vp valData
   BS.packCStringLen (pd, fromIntegral sz)
 {-# INLINE peekVal #-}
 
@@ -304,10 +407,9 @@ get
   -> IO (Maybe BS.ByteString)    -- ^ value, if present
 get (Txn txnp) (Dbi dbi) k =
   BU.unsafeUseAsCStringLen k $ \(kdata, klen) ->
-  allocaBytes 32 $ \kp -> do
-    let !vp = kp `plusPtr` 16
-    pokeByteOff kp 0 (fromIntegral klen :: CSize)
-    pokeByteOff kp 8 kdata
+  allocaBytes (2 * valSize) $ \kp -> do
+    let !vp = kp `plusPtr` valSize
+    pokeVal kp kdata klen
     code <- mdb_get txnp dbi kp vp
     if   code == _MDB_NOTFOUND
     then pure Nothing
@@ -328,12 +430,10 @@ put
 put (Txn txnp) (Dbi dbi) k v =
   BU.unsafeUseAsCStringLen k $ \(kdata, klen) ->
   BU.unsafeUseAsCStringLen v $ \(vdata, vlen) ->
-  allocaBytes 32 $ \kp -> do
-    let !vp = kp `plusPtr` 16
-    pokeByteOff kp 0 (fromIntegral klen :: CSize)
-    pokeByteOff kp 8 kdata
-    pokeByteOff vp 0 (fromIntegral vlen :: CSize)
-    pokeByteOff vp 8 vdata
+  allocaBytes (2 * valSize) $ \kp -> do
+    let !vp = kp `plusPtr` valSize
+    pokeVal kp kdata klen
+    pokeVal vp vdata vlen
     check =<< mdb_put txnp dbi kp vp 0
 {-# INLINE put #-}
 
@@ -371,15 +471,15 @@ withCursor (Txn txnp) (Dbi dbi) act = bracket open' mdb_cursor_close use'
       peek pp
     use' p = act (Cursor p)
 
--- Scan-position helper (no input key): one 32-byte buffer for both
--- output MDB_vals.
+-- Scan-position helper (no input key): one buffer for both output
+-- MDB_vals.
 cursorMove
   :: Cursor s
   -> CInt              -- MDB_cursor_op
   -> IO (Maybe (BS.ByteString, BS.ByteString))
 cursorMove (Cursor cp) op =
-  allocaBytes 32 $ \kp -> do
-    let !vp = kp `plusPtr` 16
+  allocaBytes (2 * valSize) $ \kp -> do
+    let !vp = kp `plusPtr` valSize
     code <- mdb_cursor_get cp kp vp op
     if   code == _MDB_NOTFOUND
     then pure Nothing
@@ -428,10 +528,9 @@ cursorSeek
   -> IO (Maybe (BS.ByteString, BS.ByteString))
 cursorSeek (Cursor cp) k =
   BU.unsafeUseAsCStringLen k $ \(kdata, klen) ->
-  allocaBytes 32 $ \kp -> do
-    let !vp = kp `plusPtr` 16
-    pokeByteOff kp 0 (fromIntegral klen :: CSize)
-    pokeByteOff kp 8 kdata
+  allocaBytes (2 * valSize) $ \kp -> do
+    let !vp = kp `plusPtr` valSize
+    pokeVal kp kdata klen
     code <- mdb_cursor_get cp kp vp _MDB_SET_RANGE
     if   code == _MDB_NOTFOUND
     then pure Nothing
