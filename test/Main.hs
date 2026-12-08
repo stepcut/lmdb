@@ -260,11 +260,25 @@ unitTests = testGroup "unit"
       forM_ [ flags { L.envMapSize = -1 }
             , flags { L.envMaxDbs  = -1 }
             , flags { L.envMaxDbs  = 2 ^ (32 :: Int) }
+            , flags { L.envMaxDbs  = 32768 } -- just over the limit
+              -- LMDB's sizes wrap from these, and the first write txn
+              -- would corrupt the heap
+            , flags { L.envMaxDbs  = 2 ^ (32 :: Int) - 1 }
+            , flags { L.envMaxDbs  = 70409298 }
             ] $ \bad -> do
-        r <- E.try (withTmpEnv bad (\_ -> pure ()))
+        r <- E.try $ withTmpEnv bad $ \env -> do
+          dbi <- L.openDbi env (Just "named") True
+          writeKV env dbi [("k", "v")]
         case r of
           Left (L.LMDBOther 22 _) -> pure () -- EINVAL
           _ -> assertFailure ("expected EINVAL for " ++ show bad)
+
+  , testCase "open accepts the largest envMaxDbs" $
+      withTmpEnv flags { L.envMaxDbs = 32767 } $ \env -> do
+        dbi <- L.openDbi env (Just "named") True
+        writeKV env dbi [("k", "v")]
+        v <- readKey env dbi "k"
+        v @?= Just "v"
 
   , testCase "sync flushes a no-sync env" $
       withTmpDb flags { L.envNoSync = True } $ \env dbi -> do

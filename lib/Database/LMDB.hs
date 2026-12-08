@@ -132,7 +132,9 @@ data EnvFlags = EnvFlags
     --   default of 10 MiB is intentionally small — set it to something
     --   appropriate for your workload before opening.
   , envMaxDbs   :: !Int
-    -- ^ maximum number of named sub-databases. Default 1.
+    -- ^ maximum number of named sub-databases, at most 32767.
+    --   Default 1. Every transaction allocates about 60 bytes per
+    --   database, so keep it near the number you use.
   , envNoSubdir :: !Bool
     -- ^ if 'True', treat the path as a regular file rather than a
     --   directory containing @data.mdb@ and @lock.mdb@.
@@ -218,7 +220,7 @@ invalid msg = throwIO (LMDBOther (fromIntegral e) msg)
 --   the file's parent directory must exist).
 --
 --   Throws 'LMDBException' on failure, including for a negative
---   'envMapSize' or an out-of-range 'envMaxDbs'.
+--   'envMapSize' or an 'envMaxDbs' outside 0 to 32767.
 --
 --   >>> env <- open "/tmp/mydb" defaultEnvFlags { envNoSubdir = True }
 open :: FilePath -> EnvFlags -> IO Env
@@ -243,9 +245,19 @@ open path flags = do
 checkFlags :: EnvFlags -> IO ()
 checkFlags EnvFlags { envMapSize = sz, envMaxDbs = dbs }
   | sz < 0 = invalid "open: negative envMapSize"
-  | dbs < 0 || toInteger dbs > toInteger (maxBound :: MDB_dbi) =
+  | dbs < 0 || dbs > maxDbsLimit =
       invalid "open: envMaxDbs out of range"
   | otherwise = pure ()
+
+-- The largest 'envMaxDbs'. LMDB doesn't check the value, and sizes
+-- computed from it overflow: the count with its two core databases
+-- (an unsigned int) from 2^32 - 2, a write txn's allocation (an int,
+-- 61 bytes a database) from about 35M, a read txn's (49 bytes) from
+-- about 44M. An allocation that comes out too small corrupts the heap.
+-- Well below those, every txn still allocates per database: at this
+-- limit, about 2 MB a write txn and 1.6 MB a read txn.
+maxDbsLimit :: Int
+maxDbsLimit = 32767
 
 -- | Close an environment. Must be called at most once, after all of
 --   its transactions have ended.
