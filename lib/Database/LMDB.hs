@@ -92,6 +92,7 @@ import Foreign.C.Types (CChar, CInt, CSize, CUInt)
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
 import Foreign.Ptr (Ptr, nullPtr, plusPtr)
 import Foreign.Storable (peek, peekByteOff, pokeByteOff, sizeOf)
+import System.Posix.Types (CMode)
 import Database.LMDB.Internal
 
 -- handles --------------------------------------------------------------------
@@ -141,6 +142,12 @@ data EnvFlags = EnvFlags
     --   loss may undo the most recent commits, and corrupt the
     --   database unless the filesystem preserves write order. A
     --   process crash loses nothing. Use 'sync' to flush explicitly.
+  , envMode     :: !CMode
+    -- ^ permissions for the files the environment creates,
+    --   @data.mdb@ and @lock.mdb@, less the umask. Default @0o644@.
+    --   Readers need write access to @lock.mdb@, so an environment
+    --   other users read needs @0o660@ (a group) or @0o666@; a private
+    --   one is @0o600@, as in @defaultEnvFlags { envMode = 0o600 }@.
   } deriving Show
 
 -- | Default 'EnvFlags': 10 MiB map, one database, directory layout,
@@ -155,6 +162,7 @@ defaultEnvFlags = EnvFlags
   , envNoSubdir = False
   , envReadOnly = False
   , envNoSync   = False
+  , envMode     = 0o644
   }
 
 -- MDB_NOTLS is always set: GHC multiplexes Haskell threads over OS
@@ -234,7 +242,8 @@ open path flags = do
       check =<< mdb_env_set_maxdbs envp
                     (fromIntegral (envMaxDbs flags))
       withCString path $ \cpath ->
-        check =<< mdb_env_open envp cpath (envFlagBits flags) 0o644
+        check =<< mdb_env_open envp cpath (envFlagBits flags)
+                    (envMode flags)
     pure env
 
 -- Reject values that would wrap when converted to LMDB's types.

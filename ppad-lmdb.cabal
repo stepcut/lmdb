@@ -68,6 +68,7 @@ common tests
     , tasty
     , tasty-hunit
     , tasty-quickcheck
+    , unix
 
 -- the same suite, under each RTS
 test-suite lmdb-tests
