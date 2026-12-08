@@ -8,6 +8,7 @@ import Control.Concurrent
   , newEmptyMVar
   , putMVar
   , rtsSupportsBoundThreads
+  , runInBoundThread
   , takeMVar
   , yield
   )
@@ -17,6 +18,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.Map.Strict as Map
 import qualified Database.LMDB as L
+import Foreign.C.Error (Errno(..), eDEADLK)
 import System.Directory
   ( createDirectory
   , getTemporaryDirectory
@@ -60,6 +62,12 @@ withTmpEnv envFlags k = withTmpDir $ \dir -> L.withEnv dir envFlags k
 withTmpDb :: L.EnvFlags -> (L.Env -> L.Dbi -> IO a) -> IO a
 withTmpDb envFlags k = withTmpEnv envFlags $ \env ->
   L.openDbi env Nothing True >>= k env
+
+-- EDEADLK's code, which differs between platforms
+edeadlk :: Int
+edeadlk = fromIntegral e
+  where
+    Errno e = eDEADLK
 
 -- shared bigger map for tests
 flags :: L.EnvFlags
@@ -254,6 +262,32 @@ unitTests = testGroup "unit"
               >>= putMVar bound ]
         b <- takeMVar bound
         b @?= rtsSupportsBoundThreads
+
+  , testCase "nested write txn throws EDEADLK" $
+      withTmpDb flags $ \env dbi -> do
+        let nested = L.withWriteTxn env $ \txn -> do
+              forM_ [ ("withWriteTxn", L.withWriteTxn env (\_ -> pure ()))
+                    , ("openDbi", () <$ L.openDbi env (Just "new") True)
+                    ] $ \(name, act) -> do
+                r <- E.try act
+                case r of
+                  Left (L.LMDBOther c _) | c == edeadlk -> pure ()
+                  _ -> assertFailure ("expected EDEADLK from " ++ name)
+              L.put txn dbi "k" "v"
+        -- from a bound thread (tasty's are not), and from an unbound
+        -- one, where the caller waits in runInBoundThread
+        if rtsSupportsBoundThreads then runInBoundThread nested else nested
+        forkAll [nested]
+        -- the lock was let go, and the outer txns committed
+        forkAll [writeKV env dbi [("k2", "v2")]]
+        v <- readKey env dbi "k"
+        v @?= Just "v"
+        v2 <- readKey env dbi "k2"
+        v2 @?= Just "v2"
+        r <- E.try (L.openDbi env (Just "new") False)
+        case r of
+          Left L.LMDBNotFound -> pure ()
+          _ -> assertFailure "a nested openDbi created its database"
 
   , testCase "open rejects out-of-range flags" $
       forM_ [ flags { L.envMapSize = -1 }
