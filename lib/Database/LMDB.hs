@@ -87,11 +87,13 @@ import Control.Exception
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Unsafe as BU
 import Foreign.C.Error (Errno(..), eINVAL)
-import Foreign.C.String (CString, peekCString, withCString)
+import Foreign.C.String (CString, peekCString)
 import Foreign.C.Types (CChar, CInt, CSize, CUInt)
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
 import Foreign.Ptr (Ptr, nullPtr, plusPtr)
 import Foreign.Storable (peek, peekByteOff, pokeByteOff, sizeOf)
+import qualified GHC.Foreign as GHC
+import GHC.IO.Encoding (getFileSystemEncoding)
 import Database.LMDB.Internal
 
 -- handles --------------------------------------------------------------------
@@ -216,7 +218,8 @@ invalid msg = throwIO (LMDBOther (fromIntegral e) msg)
 --   the file's parent directory must exist).
 --
 --   Throws 'LMDBException' on failure, including for a negative
---   'envMapSize' or an out-of-range 'envMaxDbs'.
+--   'envMapSize', an out-of-range 'envMaxDbs', or a path containing
+--   a NUL.
 --
 --   >>> env <- open "/tmp/mydb" defaultEnvFlags { envNoSubdir = True }
 open :: FilePath -> EnvFlags -> IO Env
@@ -233,9 +236,19 @@ open path flags = do
                     (fromIntegral (envMapSize flags))
       check =<< mdb_env_set_maxdbs envp
                     (fromIntegral (envMaxDbs flags))
-      withCString path $ \cpath ->
+      withPath "open" path $ \cpath ->
         check =<< mdb_env_open envp cpath (envFlagBits flags) 0o644
     pure env
+
+-- Pass a path to C in the filesystem's encoding, as System.Directory
+-- does. A NUL would end it early, opening some other path, so a path
+-- containing one is rejected.
+withPath :: String -> FilePath -> (CString -> IO a) -> IO a
+withPath fn path k
+  | '\0' `elem` path = invalid (fn ++ ": path contains NUL")
+  | otherwise = do
+      enc <- getFileSystemEncoding
+      GHC.withCString enc path k
 
 -- Reject values that would wrap when converted to LMDB's types.
 checkFlags :: EnvFlags -> IO ()
