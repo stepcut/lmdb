@@ -1,8 +1,18 @@
 # Changelog
 
-- 0.2.1 (unreleased)
+- 0.3.0 (unreleased)
+  * Breaking: 'EnvFlags' gains 'envMode', the permissions for the
+    environment's files (default 0644, as before).
   * Adds 'copy' and 'copyCompact' (mdb_env_copy2), a consistent copy
     of an open environment, for backups.
+  * Fixes heap corruption from a large 'envMaxDbs': it is now capped
+    at 32767.
+  * Fixes paths: one containing a NUL is rejected, rather than cut
+    short, and paths are encoded with the filesystem encoding.
+  * A write transaction, 'openDbi' or 'copy' within a write
+    transaction throws EDEADLK instead of hanging.
+  * 'put' and 'del' are safe foreign calls, as a large write
+    transaction may make them write to disk.
 
 - 0.2.0 (2026-11-04)
   * Breaking: 'openDbi' now takes an 'Env' rather than a 'Txn', and
