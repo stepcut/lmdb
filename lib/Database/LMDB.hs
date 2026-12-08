@@ -100,6 +100,7 @@ import Foreign.Ptr (Ptr, nullPtr, plusPtr)
 import Foreign.Storable (peek, peekByteOff, pokeByteOff, sizeOf)
 import qualified GHC.Foreign as GHC
 import GHC.IO.Encoding (getFileSystemEncoding)
+import System.Posix.Types (CMode)
 import Database.LMDB.Internal
 
 -- handles --------------------------------------------------------------------
@@ -152,6 +153,12 @@ data EnvFlags = EnvFlags
     --   loss may undo the most recent commits, and corrupt the
     --   database unless the filesystem preserves write order. A
     --   process crash loses nothing. Use 'sync' to flush explicitly.
+  , envMode     :: !CMode
+    -- ^ permissions for the files the environment creates,
+    --   @data.mdb@ and @lock.mdb@, less the umask. Default @0o644@.
+    --   Readers need write access to @lock.mdb@, so an environment
+    --   other users read needs @0o660@ (a group) or @0o666@; a private
+    --   one is @0o600@, as in @defaultEnvFlags { envMode = 0o600 }@.
   } deriving Show
 
 -- | Default 'EnvFlags': 10 MiB map, one database, directory layout,
@@ -166,6 +173,7 @@ defaultEnvFlags = EnvFlags
   , envNoSubdir = False
   , envReadOnly = False
   , envNoSync   = False
+  , envMode     = 0o644
   }
 
 -- MDB_NOTLS is always set: GHC multiplexes Haskell threads over OS
@@ -247,7 +255,8 @@ open path flags = do
       check =<< mdb_env_set_maxdbs envp
                     (fromIntegral (envMaxDbs flags))
       withPath "open" path $ \cpath ->
-        check =<< mdb_env_open envp cpath (envFlagBits flags) 0o644
+        check =<< mdb_env_open envp cpath (envFlagBits flags)
+                    (envMode flags)
     pure env
 
 -- Pass a path to C in the filesystem's encoding, as System.Directory
@@ -305,9 +314,10 @@ sync (Env envp _ _) = check =<< mdb_env_sync envp 1
 --   a file that must not exist. The copy opens as an environment like
 --   any other. A copy that fails partway leaves what it had written.
 --
---   The copy's file is created with mode @0666@ less the umask, so it
---   is only as private as the directory it is in: for a private copy,
---   give a directory only the owner can enter.
+--   The copy's file is created with mode @0666@ less the umask,
+--   whatever the environment's 'envMode', so it is only as private as
+--   the directory it is in: for a private copy, give a directory
+--   only the owner can enter.
 --
 --   Write transactions in this process wait for 'copy' to finish;
 --   'copyCompact' lets them carry on. Like 'withWriteTxn', 'copy' can't

@@ -28,15 +28,27 @@ import System.Directory
   )
 import System.FilePath ((</>))
 import System.IO.Error (isAlreadyExistsError)
+import System.Posix.Files
+  ( accessModes
+  , fileMode
+  , getFileStatus
+  , intersectFileModes
+  , setFileCreationMask
+  )
+import System.Posix.Types (FileMode)
 import Test.Tasty
 import Test.Tasty.HUnit
 import Test.Tasty.QuickCheck as QC
 
 main :: IO ()
-main = defaultMain $ testGroup "ppad-lmdb"
-  [ unitTests
-  , propTests
-  ]
+main = do
+  -- a fixed umask, so the modes the tests check don't depend on the
+  -- caller's
+  _ <- setFileCreationMask 0o002
+  defaultMain $ testGroup "ppad-lmdb"
+    [ unitTests
+    , propTests
+    ]
 
 -- helpers --------------------------------------------------------------------
 
@@ -70,6 +82,10 @@ edeadlk :: Int
 edeadlk = fromIntegral e
   where
     Errno e = eDEADLK
+
+-- | A file's permission bits.
+modeOf :: FilePath -> IO FileMode
+modeOf f = intersectFileModes accessModes . fileMode <$> getFileStatus f
 
 -- shared bigger map for tests
 flags :: L.EnvFlags
@@ -332,6 +348,27 @@ unitTests = testGroup "unit"
         case r of
           Left L.LMDBNotFound -> pure ()
           _ -> assertFailure "a nested openDbi created its database"
+
+  , testCase "files get envMode" $
+      forM_ [0o600, 0o660] $ \mode ->
+        withTmpDir $ \root -> do
+          let dir = root </> "dir"
+              file = root </> "file"
+          createDirectory dir
+          L.withEnv dir flags { L.envMode = mode } $ \_ -> pure ()
+          L.withEnv file flags { L.envMode = mode, L.envNoSubdir = True }
+            (\_ -> pure ())
+          forM_ [ dir </> "data.mdb", dir </> "lock.mdb"
+                , file, file ++ "-lock" ] $ \f -> do
+            m <- modeOf f
+            assertEqual f mode m
+
+  , testCase "default mode is 0644" $
+      withTmpDir $ \dir -> do
+        L.withEnv dir flags $ \_ -> pure ()
+        forM_ ["data.mdb", "lock.mdb"] $ \f -> do
+          m <- modeOf (dir </> f)
+          assertEqual f 0o644 m
 
   , testCase "open rejects out-of-range flags" $
       forM_ [ flags { L.envMapSize = -1 }
