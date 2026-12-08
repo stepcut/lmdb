@@ -274,6 +274,10 @@ sync (Env envp _) = check =<< mdb_env_sync envp 1
 --   a file that must not exist. The copy opens as an environment like
 --   any other. A copy that fails partway leaves what it had written.
 --
+--   The copy's file is created with mode @0666@ less the umask, so it
+--   is only as private as the directory it is in: for a private copy,
+--   give a directory only the owner can enter.
+--
 --   Write transactions in this process wait for 'copy' to finish;
 --   'copyCompact' lets them carry on. Like 'withWriteTxn', 'copy' must
 --   not be called within a write transaction.

@@ -329,6 +329,8 @@ unitTests = testGroup "unit"
           dbi <- L.openDbi env Nothing True
           inside <- newEmptyMVar
           release <- newEmptyMVar
+          -- under the non-threaded RTS, a copy waiting on LMDB's
+          -- writer mutex would block the only OS thread, and hang
           forkAll
             [ L.withWriteTxn env $ \txn -> do
                 L.put txn dbi "k" "v"
