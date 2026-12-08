@@ -21,6 +21,7 @@ import System.Directory
   ( createDirectory
   , getFileSize
   , getTemporaryDirectory
+  , listDirectory
   , removeDirectoryRecursive
   )
 import System.FilePath ((</>))
@@ -255,6 +256,46 @@ unitTests = testGroup "unit"
               >>= putMVar bound ]
         b <- takeMVar bound
         b @?= rtsSupportsBoundThreads
+
+  , testCase "path containing NUL is rejected" $
+      withTmpDir $ \dir -> do
+        r <- E.try (L.withEnv (dir ++ "\0x") flags (\_ -> pure ()))
+        case r of
+          Left (L.LMDBOther 22 _) -> pure () -- EINVAL
+          _ -> assertFailure "expected EINVAL for a path with a NUL"
+        -- nothing opened at the path before the NUL
+        fs <- listDirectory dir
+        fs @?= []
+
+  , testCase "copy to a path containing NUL is rejected" $
+      withTmpDir $ \root -> do
+        let dst = root </> "dst"
+        createDirectory dst
+        L.withEnv root flags $ \env ->
+          forM_ [L.copy env, L.copyCompact env] $ \cp -> do
+            r <- E.try (cp (dst ++ "\0x"))
+            case r of
+              Left (L.LMDBOther 22 _) -> pure () -- EINVAL
+              _ -> assertFailure "expected EINVAL for a path with a NUL"
+        fs <- listDirectory dst
+        fs @?= []
+
+  , testCase "path that isn't valid UTF-8 opens" $
+      withTmpDir $ \root -> do
+        -- the byte 0xFF, as the filesystem encoding decodes it
+        let dir = root </> "db-\xDCFF"
+        made <- E.try (createDirectory dir) :: IO (Either E.IOException ())
+        case made of
+          -- the filesystem refuses such names (e.g. APFS)
+          Left _ -> pure ()
+          Right () -> do
+            L.withEnv dir flags $ \env -> do
+              dbi <- L.openDbi env Nothing True
+              writeKV env dbi [("k", "v")]
+              v <- readKey env dbi "k"
+              v @?= Just "v"
+            fs <- listDirectory dir
+            assertBool "data.mdb is in the directory" ("data.mdb" `elem` fs)
 
   , testCase "open rejects out-of-range flags" $
       forM_ [ flags { L.envMapSize = -1 }

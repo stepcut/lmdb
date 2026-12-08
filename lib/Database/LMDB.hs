@@ -89,11 +89,13 @@ import Control.Exception
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Unsafe as BU
 import Foreign.C.Error (Errno(..), eINVAL)
-import Foreign.C.String (CString, peekCString, withCString)
+import Foreign.C.String (CString, peekCString)
 import Foreign.C.Types (CChar, CInt, CSize, CUInt)
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
 import Foreign.Ptr (Ptr, nullPtr, plusPtr)
 import Foreign.Storable (peek, peekByteOff, pokeByteOff, sizeOf)
+import qualified GHC.Foreign as GHC
+import GHC.IO.Encoding (getFileSystemEncoding)
 import Database.LMDB.Internal
 
 -- handles --------------------------------------------------------------------
@@ -220,7 +222,8 @@ invalid msg = throwIO (LMDBOther (fromIntegral e) msg)
 --   the file's parent directory must exist).
 --
 --   Throws 'LMDBException' on failure, including for a negative
---   'envMapSize' or an 'envMaxDbs' outside 0 to 32767.
+--   'envMapSize', an 'envMaxDbs' outside 0 to 32767, or a path
+--   containing a NUL.
 --
 --   >>> env <- open "/tmp/mydb" defaultEnvFlags { envNoSubdir = True }
 open :: FilePath -> EnvFlags -> IO Env
@@ -237,9 +240,19 @@ open path flags = do
                     (fromIntegral (envMapSize flags))
       check =<< mdb_env_set_maxdbs envp
                     (fromIntegral (envMaxDbs flags))
-      withCString path $ \cpath ->
+      withPath "open" path $ \cpath ->
         check =<< mdb_env_open envp cpath (envFlagBits flags) 0o644
     pure env
+
+-- Pass a path to C in the filesystem's encoding, as System.Directory
+-- does. A NUL would end it early, opening some other path, so a path
+-- containing one is rejected.
+withPath :: String -> FilePath -> (CString -> IO a) -> IO a
+withPath fn path k
+  | '\0' `elem` path = invalid (fn ++ ": path contains NUL")
+  | otherwise = do
+      enc <- getFileSystemEncoding
+      GHC.withCString enc path k
 
 -- Reject values that would wrap when converted to LMDB's types.
 checkFlags :: EnvFlags -> IO ()
@@ -299,7 +312,7 @@ copy :: Env -> FilePath -> IO ()
 copy env@(Env _ lock) path =
   -- mdb_env_copy2 takes LMDB's writer mutex to snapshot the meta
   -- pages; queue on the env lock instead, as 'locked' does
-  withMVar lock $ \_ -> copyWith env path 0
+  withMVar lock $ \_ -> copyWith "copy" env path 0
 
 -- | Like 'copy', but compacts the copy: free pages are left out and
 --   the pages renumbered, so the copy may be much smaller than the
@@ -312,12 +325,12 @@ copy env@(Env _ lock) path =
 --
 --   >>> copyCompact env "/backups/mydb"
 copyCompact :: Env -> FilePath -> IO ()
-copyCompact env path = copyWith env path _MDB_CP_COMPACT
+copyCompact env path = copyWith "copyCompact" env path _MDB_CP_COMPACT
 
 -- Copy with the given MDB_CP_* flags.
-copyWith :: Env -> FilePath -> CUInt -> IO ()
-copyWith (Env envp _) path flags =
-  withCString path $ \cpath ->
+copyWith :: String -> Env -> FilePath -> CUInt -> IO ()
+copyWith fn (Env envp _) path flags =
+  withPath fn path $ \cpath ->
     check =<< mdb_env_copy2 envp cpath flags
 
 -- transactions ---------------------------------------------------------------
