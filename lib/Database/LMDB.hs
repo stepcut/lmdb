@@ -82,13 +82,16 @@ module Database.LMDB (
   , LMDBException(..)
   ) where
 
-import Control.Concurrent (rtsSupportsBoundThreads, runInBoundThread)
+import Control.Concurrent
+  (ThreadId, myThreadId, rtsSupportsBoundThreads, runInBoundThread)
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Exception
-  (Exception, bracket, mask, onException, throwIO)
+  (Exception, bracket, finally, mask, onException, throwIO)
+import Control.Monad (when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Unsafe as BU
-import Foreign.C.Error (Errno(..), eINVAL)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Foreign.C.Error (Errno(..), eDEADLK, eINVAL)
 import Foreign.C.String (CString, peekCString)
 import Foreign.C.Types (CChar, CInt, CSize, CUInt)
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
@@ -105,6 +108,7 @@ import Database.LMDB.Internal
 data Env = Env
   {-# UNPACK #-} !(Ptr MDB_env)
   {-# UNPACK #-} !(MVar ()) -- held for the duration of a write txn
+  {-# UNPACK #-} !(IORef (Maybe ThreadId)) -- the thread in a write txn's action
 
 -- | Phantom tag for read-only transactions.
 data RO
@@ -230,11 +234,12 @@ open :: FilePath -> EnvFlags -> IO Env
 open path flags = do
   checkFlags flags
   lock <- newMVar ()
+  owner <- newIORef Nothing
   mask $ \restore -> do
     envp <- alloca $ \pp -> do
       check =<< mdb_env_create pp
       peek pp
-    let env = Env envp lock
+    let env = Env envp lock owner
     flip onException (close env) . restore $ do
       check =<< mdb_env_set_mapsize envp
                     (fromIntegral (envMapSize flags))
@@ -275,7 +280,7 @@ maxDbsLimit = 32767
 -- | Close an environment. Must be called at most once, after all of
 --   its transactions have ended.
 close :: Env -> IO ()
-close (Env envp _) = mdb_env_close envp
+close (Env envp _ _) = mdb_env_close envp
 
 -- | Bracketed environment lifecycle: 'open' the environment, run the
 --   action, 'close' on exit (including async exceptions).
@@ -289,7 +294,7 @@ withEnv path flags = bracket (open path flags) close
 --
 --   >>> sync env
 sync :: Env -> IO ()
-sync (Env envp _) = check =<< mdb_env_sync envp 1
+sync (Env envp _ _) = check =<< mdb_env_sync envp 1
 
 -- | Copy the environment to another path, for a backup. The copy is
 --   consistent: it holds the environment as of one transaction.
@@ -304,12 +309,14 @@ sync (Env envp _) = check =<< mdb_env_sync envp 1
 --   give a directory only the owner can enter.
 --
 --   Write transactions in this process wait for 'copy' to finish;
---   'copyCompact' lets them carry on. Like 'withWriteTxn', 'copy' must
---   not be called within a write transaction.
+--   'copyCompact' lets them carry on. Like 'withWriteTxn', 'copy' can't
+--   be called within a write transaction, and throws 'LMDBOther' with
+--   EDEADLK's code there.
 --
 --   >>> copy env "/backups/mydb"
 copy :: Env -> FilePath -> IO ()
-copy env@(Env _ lock) path =
+copy env@(Env _ lock _) path = do
+  notNested "copy" env
   -- mdb_env_copy2 takes LMDB's writer mutex to snapshot the meta
   -- pages; queue on the env lock instead, as 'locked' does
   withMVar lock $ \_ -> copyWith "copy" env path 0
@@ -329,14 +336,14 @@ copyCompact env path = copyWith "copyCompact" env path _MDB_CP_COMPACT
 
 -- Copy with the given MDB_CP_* flags.
 copyWith :: String -> Env -> FilePath -> CUInt -> IO ()
-copyWith fn (Env envp _) path flags =
+copyWith fn (Env envp _ _) path flags =
   withPath fn path $ \cpath ->
     check =<< mdb_env_copy2 envp cpath flags
 
 -- transactions ---------------------------------------------------------------
 
 beginTxn :: Env -> CUInt -> IO (Ptr MDB_txn)
-beginTxn (Env envp _) flags = alloca $ \pp -> do
+beginTxn (Env envp _ _) flags = alloca $ \pp -> do
   check =<< mdb_txn_begin envp nullPtr flags pp
   peek pp
 
@@ -356,7 +363,11 @@ withReadTxn env act =
 --   returns normally; aborts on exception.
 --
 --   Write transactions are serialized: one waits for any other in
---   progress to finish. They must not be nested.
+--   progress to finish. They can't be nested: one begun within
+--   another's action would wait for itself, so it throws
+--   'LMDBOther' with EDEADLK's code instead. A wait the binding can't see,
+--   such as an action waiting for another thread that begins a write
+--   transaction, still deadlocks.
 --
 --   LMDB requires a write transaction to begin and end on the same
 --   OS thread. Under the threaded RTS, if the calling thread is
@@ -367,21 +378,42 @@ withReadTxn env act =
 --
 --   >>> withWriteTxn env $ \txn -> ...
 withWriteTxn :: Env -> (Txn RW -> IO a) -> IO a
-withWriteTxn env act = locked env 0 (act . Txn)
+withWriteTxn env act = locked "withWriteTxn" env 0 (act . Txn)
 
 -- Run a txn under the env lock, committing if the action returns
 -- normally and aborting if it throws.
-locked :: Env -> CUInt -> (Ptr MDB_txn -> IO a) -> IO a
-locked env@(Env _ lock) flags act =
+locked :: String -> Env -> CUInt -> (Ptr MDB_txn -> IO a) -> IO a
+locked fn env@(Env _ lock owner) flags act = do
+  notNested fn env
   -- writers queue on the lock, not on LMDB's own mutex, which would
   -- block an OS thread: under the non-threaded RTS, the only one
   withMVar lock $ \_ -> pinned $ mask $ \restore -> do
-    txnp <- beginTxn env flags
-    r <- restore (act txnp) `onException` mdb_txn_abort txnp
-    -- the commit runs masked, and must not be followed by an abort:
-    -- mdb_txn_commit ends the txn whether or not it succeeds
-    check =<< mdb_txn_commit txnp
-    pure r
+    -- the thread the action runs on, which differs from the caller's
+    -- under the threaded RTS; cleared before the lock is let go
+    writeIORef owner . Just =<< myThreadId
+    flip finally (writeIORef owner Nothing) $ do
+      txnp <- beginTxn env flags
+      r <- restore (act txnp) `onException` mdb_txn_abort txnp
+      -- the commit runs masked, and must not be followed by an abort:
+      -- mdb_txn_commit ends the txn whether or not it succeeds
+      check =<< mdb_txn_commit txnp
+      pure r
+
+-- Refuse to wait on the env lock from the thread holding it: one
+-- running a write txn's action. Only the owner sets the field to its
+-- own id, so no other thread can see a match.
+notNested :: String -> Env -> IO ()
+notNested fn (Env _ _ owner) = do
+  held <- readIORef owner
+  me <- myThreadId
+  when (held == Just me) $
+    deadlock (fn ++ ": called within a write transaction")
+
+-- Refuse a call that would wait on a lock this thread holds.
+deadlock :: String -> IO a
+deadlock msg = throwIO (LMDBOther (fromIntegral e) msg)
+  where
+    Errno e = eDEADLK
 
 -- Run an action on a single OS thread. Under the non-threaded RTS,
 -- all Haskell code already does.
@@ -401,7 +433,8 @@ pinned act
 --   The handle is valid until the 'Env' is closed. Open each database
 --   once, up front, and reuse the handle: a transaction that began
 --   before 'openDbi' returned can't use it. Like a write transaction,
---   'openDbi' must not be called within 'withWriteTxn'.
+--   'openDbi' can't be called within 'withWriteTxn', and throws
+--   'LMDBOther' with EDEADLK's code there.
 --
 --   >>> dbi <- openDbi env Nothing True
 openDbi
@@ -412,7 +445,7 @@ openDbi
 openDbi env mname create = withName mname $ \cname ->
   -- LMDB forbids concurrent mdb_dbi_open calls, and keeps a handle
   -- only once the txn that opened it commits; 'locked' ensures both
-  locked env txnFlags $ \txnp -> alloca $ \pp -> do
+  locked "openDbi" env txnFlags $ \txnp -> alloca $ \pp -> do
     check =<< mdb_dbi_open txnp cname dbiFlags pp
     Dbi <$> peek pp
   where
