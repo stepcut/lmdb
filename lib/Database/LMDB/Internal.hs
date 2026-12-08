@@ -184,13 +184,16 @@ _MDB_BAD_DBI          = -30780
 
 -- foreign imports ------------------------------------------------------------
 
--- The key-value and cursor calls are unsafe: they are short and don't
+-- The lookup and cursor calls are unsafe: they are short and don't
 -- block, so skipping the safe-call overhead (roughly 100ns a call) is
 -- worthwhile. The cost is that an unsafe call can't be descheduled: a
 -- page fault on data not yet in memory stalls the calling capability,
 -- and under the threaded RTS any GC waiting on it, until the read
--- completes. Calls that may block for long (txn begin and commit,
--- environment setup) remain safe.
+-- completes. mdb_put and mdb_del are safe: once a write txn has
+-- dirtied more pages than LMDB keeps in memory, they write some out
+-- (mdb_page_spill), and an unsafe call would hold up every GC, and so
+-- every thread, for the write. Calls that may block for long (txn
+-- begin and commit, environment setup) remain safe.
 
 -- environment lifecycle
 
@@ -248,7 +251,7 @@ foreign import capi unsafe "lmdb.h mdb_get"
   mdb_get
     :: Ptr MDB_txn -> MDB_dbi -> Ptr MDB_val -> Ptr MDB_val -> IO CInt
 
-foreign import capi unsafe "lmdb.h mdb_put"
+foreign import capi "lmdb.h mdb_put"
   mdb_put
     :: Ptr MDB_txn
     -> MDB_dbi
@@ -257,7 +260,7 @@ foreign import capi unsafe "lmdb.h mdb_put"
     -> CUInt            -- flags
     -> IO CInt
 
-foreign import capi unsafe "lmdb.h mdb_del"
+foreign import capi "lmdb.h mdb_del"
   mdb_del
     :: Ptr MDB_txn
     -> MDB_dbi
