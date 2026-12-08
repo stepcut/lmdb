@@ -28,6 +28,9 @@ module Database.LMDB.Internal (
   , _MDB_NOMETASYNC
   , _MDB_NOTLS
 
+  -- * Copy flags
+  , _MDB_CP_COMPACT
+
   -- * Database open flags
   , _MDB_CREATE
 
@@ -64,6 +67,7 @@ module Database.LMDB.Internal (
   , mdb_env_set_mapsize
   , mdb_env_set_maxdbs
   , mdb_env_sync
+  , mdb_env_copy2
 
   -- * Transactions
   , mdb_txn_begin
@@ -138,6 +142,11 @@ _MDB_RDONLY      = 0x20000
 _MDB_NOMETASYNC  = 0x40000
 _MDB_NOTLS       = 0x200000
 
+-- copy flags -----------------------------------------------------------------
+
+_MDB_CP_COMPACT :: CUInt
+_MDB_CP_COMPACT = 0x01
+
 -- database open flags --------------------------------------------------------
 
 _MDB_CREATE :: CUInt
@@ -190,7 +199,7 @@ _MDB_BAD_DBI          = -30780
 -- page fault on data not yet in memory stalls the calling capability,
 -- and under the threaded RTS any GC waiting on it, until the read
 -- completes. Calls that may block for long (txn begin and commit,
--- environment setup) remain safe.
+-- environment setup and copies) remain safe.
 
 -- environment lifecycle
 
@@ -212,6 +221,9 @@ foreign import capi "lmdb.h mdb_env_set_maxdbs"
 
 foreign import capi "lmdb.h mdb_env_sync"
   mdb_env_sync :: Ptr MDB_env -> CInt -> IO CInt
+
+foreign import capi "lmdb.h mdb_env_copy2"
+  mdb_env_copy2 :: Ptr MDB_env -> CString -> CUInt -> IO CInt
 
 -- transactions
 

@@ -50,6 +50,8 @@ module Database.LMDB (
   , close
   , withEnv
   , sync
+  , copy
+  , copyCompact
 
   -- * Transactions
   , Txn
@@ -263,6 +265,44 @@ withEnv path flags = bracket (open path flags) close
 --   >>> sync env
 sync :: Env -> IO ()
 sync (Env envp _) = check =<< mdb_env_sync envp 1
+
+-- | Copy the environment to another path, for a backup. The copy is
+--   consistent: it holds the environment as of one transaction.
+--
+--   The path names a directory that must already exist and hold no
+--   @data.mdb@, or, if the environment was opened with 'envNoSubdir',
+--   a file that must not exist. The copy opens as an environment like
+--   any other. A copy that fails partway leaves what it had written.
+--
+--   Write transactions in this process wait for 'copy' to finish;
+--   'copyCompact' lets them carry on. Like 'withWriteTxn', 'copy' must
+--   not be called within a write transaction.
+--
+--   >>> copy env "/backups/mydb"
+copy :: Env -> FilePath -> IO ()
+copy env@(Env _ lock) path =
+  -- mdb_env_copy2 takes LMDB's writer mutex to snapshot the meta
+  -- pages; queue on the env lock instead, as 'locked' does
+  withMVar lock $ \_ -> copyWith env path 0
+
+-- | Like 'copy', but compacts the copy: free pages are left out and
+--   the pages renumbered, so the copy may be much smaller than the
+--   environment. Slower than 'copy'.
+--
+--   The copy is taken in a read transaction, so writers carry on
+--   meanwhile, and it may be called within a write transaction. As
+--   with any long read transaction, pages freed during the copy can't
+--   be reused until it ends, so the environment may grow.
+--
+--   >>> copyCompact env "/backups/mydb"
+copyCompact :: Env -> FilePath -> IO ()
+copyCompact env path = copyWith env path _MDB_CP_COMPACT
+
+-- Copy with the given MDB_CP_* flags.
+copyWith :: Env -> FilePath -> CUInt -> IO ()
+copyWith (Env envp _) path flags =
+  withCString path $ \cpath ->
+    check =<< mdb_env_copy2 envp cpath flags
 
 -- transactions ---------------------------------------------------------------
 

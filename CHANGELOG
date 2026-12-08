@@ -1,5 +1,9 @@
 # Changelog
 
+- 0.2.1 (unreleased)
+  * Adds 'copy' and 'copyCompact' (mdb_env_copy2), a consistent copy
+    of an open environment, for backups.
+
 - 0.2.0 (2026-11-04)
   * Breaking: 'openDbi' now takes an 'Env' rather than a 'Txn', and
     opens the database in a transaction of its own. The handle is

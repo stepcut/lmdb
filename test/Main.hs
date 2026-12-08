@@ -19,6 +19,7 @@ import qualified Data.Map.Strict as Map
 import qualified Database.LMDB as L
 import System.Directory
   ( createDirectory
+  , getFileSize
   , getTemporaryDirectory
   , removeDirectoryRecursive
   )
@@ -269,6 +270,125 @@ unitTests = testGroup "unit"
       withTmpDb flags { L.envNoSync = True } $ \env dbi -> do
         writeKV env dbi [("k", "v")]
         L.sync env
+
+  , testCase "copy holds what was written" $
+      withTmpDir $ \root -> do
+        let src = root </> "src"
+            dst = root </> "dst"
+        createDirectory src
+        createDirectory dst
+        L.withEnv src flags $ \env -> do
+          dbi <- L.openDbi env (Just "named") True
+          writeKV env dbi [("a", "1"), ("b", "2")]
+          L.copy env dst
+        L.withEnv dst flags $ \env -> do
+          dbi <- L.openDbi env (Just "named") False
+          v <- readKey env dbi "b"
+          v @?= Just "2"
+
+  , testCase "copyCompact leaves out free pages" $
+      withTmpDir $ \root -> do
+        let src = root </> "src"
+            dst = root </> "dst"
+        createDirectory src
+        createDirectory dst
+        L.withEnv src flags $ \env -> do
+          dbi <- L.openDbi env Nothing True
+          writeKV env dbi [ (BSC.pack (show i), BS.replicate 400 0)
+                          | i <- [1 .. 2000 :: Int] ]
+          L.withWriteTxn env $ \txn ->
+            forM_ [2 .. 2000 :: Int] $ \i -> L.del txn dbi (BSC.pack (show i))
+          L.copyCompact env dst
+        srcSize <- getFileSize (src </> "data.mdb")
+        dstSize <- getFileSize (dst </> "data.mdb")
+        assertBool "compacted copy is smaller" (dstSize < srcSize)
+        L.withEnv dst flags $ \env -> do
+          dbi <- L.openDbi env Nothing False
+          v <- readKey env dbi "1"
+          v @?= Just (BS.replicate 400 0)
+          gone <- readKey env dbi "2"
+          gone @?= Nothing
+
+  , testCase "copy refuses to overwrite" $
+      withTmpDir $ \root -> do
+        let dst = root </> "dst"
+        createDirectory dst
+        L.withEnv root flags $ \env -> do
+          _ <- L.openDbi env Nothing True
+          L.copy env dst
+          r <- E.try (L.copy env dst)
+          case r of
+            Left (L.LMDBOther 17 _) -> pure () -- EEXIST
+            _ -> assertFailure "expected EEXIST from a second copy"
+
+  , testCase "copy waits for a writer in another thread" $
+      withTmpDir $ \root -> do
+        let dst = root </> "dst"
+        createDirectory dst
+        L.withEnv root flags $ \env -> do
+          dbi <- L.openDbi env Nothing True
+          inside <- newEmptyMVar
+          release <- newEmptyMVar
+          forkAll
+            [ L.withWriteTxn env $ \txn -> do
+                L.put txn dbi "k" "v"
+                putMVar inside ()
+                takeMVar release
+            , do takeMVar inside
+                 _ <- forkIO $ yield >> putMVar release ()
+                 L.copy env dst
+            ]
+        L.withEnv dst flags $ \env -> do
+          dbi <- L.openDbi env Nothing False
+          v <- readKey env dbi "k"
+          v @?= Just "v"
+
+  , testCase "copyCompact within a write txn copies what was committed" $
+      withTmpDir $ \root -> do
+        let dst = root </> "dst"
+        createDirectory dst
+        L.withEnv root flags $ \env -> do
+          dbi <- L.openDbi env Nothing True
+          writeKV env dbi [("a", "1")]
+          L.withWriteTxn env $ \txn -> do
+            L.put txn dbi "b" "2"
+            L.copyCompact env dst
+        L.withEnv dst flags $ \env -> do
+          dbi <- L.openDbi env Nothing False
+          a <- readKey env dbi "a"
+          b <- readKey env dbi "b"
+          (a, b) @?= (Just "1", Nothing)
+
+  , testCase "copy with envNoSubdir writes a file" $
+      withTmpDir $ \root -> do
+        let nsd = flags { L.envNoSubdir = True }
+            src = root </> "src.mdb"
+            dst = root </> "dst.mdb"
+        L.withEnv src nsd $ \env -> do
+          dbi <- L.openDbi env Nothing True
+          writeKV env dbi [("k", "v")]
+          L.copy env dst
+        L.withEnv dst nsd $ \env -> do
+          dbi <- L.openDbi env Nothing False
+          v <- readKey env dbi "k"
+          v @?= Just "v"
+
+  , testCase "copy from a read-only env" $
+      withTmpDir $ \root -> do
+        let src = root </> "src"
+            dst = root </> "dst"
+            dst' = root </> "dst-compact"
+        mapM_ createDirectory [src, dst, dst']
+        L.withEnv src flags $ \env -> do
+          dbi <- L.openDbi env Nothing True
+          writeKV env dbi [("k", "v")]
+        L.withEnv src flags { L.envReadOnly = True } $ \env -> do
+          L.copy env dst
+          L.copyCompact env dst'
+        forM_ [dst, dst'] $ \d -> L.withEnv d flags $ \env -> do
+          dbi <- L.openDbi env Nothing False
+          v <- readKey env dbi "k"
+          v @?= Just "v"
 
   , testCase "cursor walks keys in ascending order" $
       withTmpDb flags $ \env dbi -> do
